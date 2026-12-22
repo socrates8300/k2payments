@@ -18,7 +18,8 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Mutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,7 +55,7 @@ pub struct TcpInboundConfig {
 pub struct TcpInboundChannel {
     config: TcpInboundConfig,
     paused: Arc<AtomicBool>,
-    shutdown_tx: Arc<watch::Sender<bool>>,
+    shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -64,7 +65,7 @@ impl TcpInboundChannel {
         Self {
             config,
             paused: Arc::new(AtomicBool::new(false)),
-            shutdown_tx: Arc::new(shutdown_tx),
+            shutdown_tx,
             shutdown_rx,
         }
     }
@@ -104,7 +105,7 @@ impl InboundChannel for TcpInboundChannel {
         let listener = TcpListener::bind(&self.config.bind).await.map_err(|e| {
             ChannelError::new(format!("tcp bind failed on {}: {e}", self.config.bind))
         })?;
-        let inflight = Arc::new(Semaphore::new(TCP_MAX_INFLIGHT));
+        let mut connections = JoinSet::new();
         let mut shutdown_rx = self.shutdown_rx.clone();
 
         loop {
@@ -119,10 +120,15 @@ impl InboundChannel for TcpInboundChannel {
             // Watch the shutdown signal alongside accept(): an idle listener
             // must exit promptly instead of waiting for the next connection.
             let stream = tokio::select! {
+                biased;
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow_and_update() {
                         break;
                     }
+                    continue;
+                }
+                Some(result) = connections.join_next() => {
+                    result.map_err(connection_error)?;
                     continue;
                 }
                 accepted = listener.accept() => {
@@ -132,7 +138,7 @@ impl InboundChannel for TcpInboundChannel {
                 }
             };
 
-            let Ok(permit) = inflight.clone().try_acquire_owned() else {
+            if connections.len() >= TCP_MAX_INFLIGHT {
                 tracing::warn!("tcp inbound at concurrency limit; dropping connection");
                 continue;
             };
@@ -142,13 +148,17 @@ impl InboundChannel for TcpInboundChannel {
             let content_type = self.config.content_type.clone();
             let auth_token = self.config.auth_token.clone();
             let acceptor = acceptor.clone();
-            let conn_shutdown = self.shutdown_rx.clone();
+            let mut conn_shutdown = self.shutdown_rx.clone();
             let idle_timeout = self.config.idle_timeout;
-            tokio::spawn(async move {
-                let _permit = permit;
+            connections.spawn(async move {
                 let result = match acceptor {
                     Some(acceptor) => {
-                        match tokio::time::timeout(TCP_IO_TIMEOUT, acceptor.accept(stream)).await {
+                        let handshake = tokio::select! {
+                            biased;
+                            _ = shutdown_signal(&mut conn_shutdown) => return,
+                            result = tokio::time::timeout(TCP_IO_TIMEOUT, acceptor.accept(stream)) => result,
+                        };
+                        match handshake {
                             Ok(Ok(tls_stream)) => {
                                 process_connection(
                                     tls_stream,
@@ -186,7 +196,9 @@ impl InboundChannel for TcpInboundChannel {
             });
         }
 
-        Ok(())
+        drop(listener);
+        drop(sender);
+        drain_connections(&mut connections, TCP_IO_TIMEOUT).await
     }
 
     async fn shutdown(&self) -> Result<(), ChannelError> {
@@ -302,6 +314,32 @@ impl OutboundChannel for TcpOutboundChannel {
     }
 }
 
+fn connection_error(error: tokio::task::JoinError) -> ChannelError {
+    ChannelError::new(format!("TCP connection task failed: {error}"))
+}
+
+/// Reads and handshakes stop immediately. A decoded frame keeps its queue
+/// position until delivered or until the shared shutdown deadline expires.
+async fn drain_connections(
+    connections: &mut JoinSet<()>,
+    deadline: Duration,
+) -> Result<(), ChannelError> {
+    let drain = async {
+        while let Some(result) = connections.join_next().await {
+            result.map_err(connection_error)?;
+        }
+        Ok(())
+    };
+    match tokio::time::timeout(deadline, drain).await {
+        Ok(result) => result,
+        Err(_) => {
+            let pending = connections.len();
+            connections.shutdown().await;
+            Err(ChannelError::new(format!("TCP shutdown timed out with {pending} unfinished connections; decoded frames may be undelivered")))
+        }
+    }
+}
+
 async fn process_connection<S>(
     stream: S,
     framing: TcpFraming,
@@ -345,7 +383,6 @@ where
                 };
                 send_inbound(
                     &sender,
-                    &mut shutdown_rx,
                     InboundMessage {
                         raw: decode_utf8_payload(&frame)?,
                         content_type: content_type.clone(),
@@ -366,7 +403,6 @@ where
                 };
                 send_inbound(
                     &sender,
-                    &mut shutdown_rx,
                     InboundMessage {
                         raw: decode_utf8_payload(&frame)?,
                         content_type: content_type.clone(),
@@ -441,7 +477,6 @@ where
                 }
                 send_inbound(
                     &sender,
-                    &mut shutdown_rx,
                     InboundMessage {
                         raw: decode_utf8_payload(&buf)?,
                         content_type: content_type.clone(),
@@ -478,6 +513,7 @@ where
     F: std::future::Future<Output = Result<T, ChannelError>>,
 {
     tokio::select! {
+        biased;
         _ = shutdown_signal(shutdown_rx) => Ok(None),
         result = tokio::time::timeout(timeout, op) => match result {
             Ok(value) => value.map(Some),
@@ -486,19 +522,13 @@ where
     }
 }
 
-/// Enqueue a message, aborting cleanly if shutdown fires while the queue is
-/// full (otherwise a blocked send would hold the sender open past shutdown).
 async fn send_inbound(
     sender: &mpsc::Sender<InboundMessage>,
-    shutdown_rx: &mut watch::Receiver<bool>,
     message: InboundMessage,
 ) -> Result<(), ChannelError> {
-    tokio::select! {
-        _ = shutdown_signal(shutdown_rx) => Ok(()),
-        result = sender.send(message) => {
-            result.map_err(|e| ChannelError::new(format!("inbound queue send failed: {e}")))
-        }
-    }
+    sender.send(message).await.map_err(|_| {
+        ChannelError::new("inbound queue closed before decoded TCP frame was delivered")
+    })
 }
 
 const MAX_FRAME_SIZE: usize = 10 * 1024 * 1024;
@@ -874,5 +904,81 @@ mod tests {
             Ok(0) | Err(_) => {}
             Ok(n) => panic!("idle connection should be closed; read {n} bytes"),
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_unfinished_tls_handshake() {
+        let (_dir, cert, key, _) = tls_fixtures();
+        let port = find_available_port();
+        let mut config = inbound_config(port);
+        config.tls_cert_path = Some(cert);
+        config.tls_key_path = Some(key);
+        let inbound = TcpInboundChannel::new(config);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let runner = inbound.clone();
+        let handle = tokio::spawn(async move { runner.run(sender).await });
+        let _idle = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(socket) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    break socket;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("listener did not start");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while receiver.sender_strong_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connection was not accepted");
+        inbound.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("TLS handshake held up shutdown")
+            .unwrap()
+            .unwrap();
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_delivers_decoded_frame_when_queue_capacity_returns() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let permit = sender.clone().reserve_owned().await.unwrap();
+        let mut connections = tokio::task::JoinSet::new();
+        connections.spawn(async move {
+            super::send_inbound(
+                &sender,
+                mx20022_channels::InboundMessage {
+                    raw: "decoded".into(),
+                    content_type: "application/xml".into(),
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let drain = super::drain_connections(&mut connections, Duration::from_secs(2));
+        tokio::pin!(drain);
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!("drain finished with a full queue: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(permit);
+        drain.await.unwrap();
+        assert_eq!(receiver.recv().await.unwrap().raw, "decoded");
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_connections_still_waiting_at_deadline() {
+        let mut connections = tokio::task::JoinSet::new();
+        connections.spawn(std::future::pending());
+        let error = super::drain_connections(&mut connections, Duration::from_millis(5))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("undelivered"));
+        assert!(connections.is_empty());
     }
 }

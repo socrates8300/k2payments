@@ -41,7 +41,18 @@ impl SqliteStore {
             .map_err(|e| StoreError::new(format!("invalid sqlite url `{database_url}`: {e}")))?
             .create_if_missing(true);
         let mut pool_options = SqlitePoolOptions::new();
-        if let Some(size) = pool_size {
+        let (path, params) = connect_url.split_once('?').unwrap_or((&connect_url, ""));
+        if matches!(path, "sqlite::memory:" | "sqlite://:memory:")
+            || params.split('&').any(|param| param == "mode=memory")
+        {
+            // Shared-cache reads can reject a concurrent write with SQLITE_LOCKED.
+            // Keep one connection alive: closing it would erase the entire database.
+            pool_options = pool_options
+                .max_connections(1)
+                .idle_timeout(None)
+                .max_lifetime(None)
+                .test_before_acquire(false);
+        } else if let Some(size) = pool_size {
             pool_options = pool_options.max_connections(size.max(1));
         }
         let pool = pool_options.connect_lazy_with(connect_options);
@@ -109,9 +120,7 @@ impl SqliteStore {
 }
 
 fn normalize_sqlite_url(url: &str) -> String {
-    if url == "sqlite::memory:" {
-        "sqlite::memory:".to_string()
-    } else if url.starts_with("sqlite:") {
+    if url.starts_with("sqlite:") {
         url.to_string()
     } else {
         format!("sqlite:{url}")
@@ -208,9 +217,14 @@ impl Store for SqliteStore {
     async fn begin_transaction(&self, record: &TransactionRecord) -> Result<(), StoreError> {
         self.ensure_initialized().await?;
         sqlx::query(
-            "INSERT OR REPLACE INTO transactions
+            "INSERT INTO transactions
              (tx_id, pipeline, source_channel, message_type, raw_message, state, received_at, completed_at, key_fields_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT (tx_id) DO UPDATE SET
+                pipeline = excluded.pipeline, source_channel = excluded.source_channel,
+                message_type = excluded.message_type, raw_message = excluded.raw_message,
+                state = excluded.state, received_at = excluded.received_at,
+                completed_at = excluded.completed_at, key_fields_json = excluded.key_fields_json",
         )
         .bind(&record.tx_id)
         .bind(&record.pipeline)
@@ -263,7 +277,11 @@ impl Store for SqliteStore {
         let state = match outcome {
             Outcome::Committed => "COMMITTED",
             Outcome::Aborted => "ABORTED",
-            Outcome::Poison => "POISON",
+            Outcome::Poison => {
+                return self
+                    .poison_transaction(tx_id, "pipeline outcome poison")
+                    .await
+            }
         };
 
         sqlx::query("UPDATE transactions SET state = ?1, completed_at = ?2 WHERE tx_id = ?3")
@@ -275,6 +293,50 @@ impl Store for SqliteStore {
             .map_err(|e| StoreError::new(format!("complete_transaction failed: {e}")))?;
 
         Ok(())
+    }
+
+    async fn poison_transaction(&self, tx_id: &str, reason: &str) -> Result<(), StoreError> {
+        self.ensure_initialized().await?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::new(format!("poison begin failed: {e}")))?;
+        let failed_at = encode_time(SystemTime::now());
+        let updated = sqlx::query(
+            "UPDATE transactions SET state = 'POISON', completed_at = ?1
+             WHERE tx_id = ?2 AND state IN ('RECEIVED','PREPARING','PREPARED','COMMITTING','ABORTING')",
+        )
+        .bind(&failed_at)
+        .bind(tx_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::new(format!("poison update failed: {e}")))?;
+        if updated.rows_affected() != 1 {
+            return Err(StoreError::new(format!(
+                "transaction is not in flight: {tx_id}"
+            )));
+        }
+
+        let saved = sqlx::query(
+            "INSERT INTO dead_letters (id, tx_id, reason, failed_at, raw_message)
+             SELECT ?1, tx_id, ?2, ?3, raw_message FROM transactions WHERE tx_id = ?4",
+        )
+        .bind(format!("DL-{tx_id}"))
+        .bind(reason)
+        .bind(failed_at)
+        .bind(tx_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::new(format!("dead letter insert failed: {e}")))?;
+        if saved.rows_affected() != 1 {
+            return Err(StoreError::new(format!(
+                "dead letter was not saved for {tx_id}"
+            )));
+        }
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::new(format!("poison commit failed: {e}")))
     }
 
     async fn append_context_entry(
@@ -592,45 +654,35 @@ impl Store for SqliteStore {
 
     async fn replay_dead_letter(&self, id: &str) -> Result<(), StoreError> {
         self.ensure_initialized().await?;
-        // Replay is a single atomic unit: reset the transaction row to
-        // RECEIVED (so startup recovery picks it up) and consume the dead
-        // letter. Deleting the letter alone would lose the raw message.
+        // Claim the letter before touching its row. A stale claim rolls back
+        // the deletion, and concurrent callers cannot both consume it.
         let mut tx = self
             .pool
             .begin()
             .await
-            .map_err(|e| StoreError::new(format!("replay_dead_letter begin failed: {e}")))?;
-
-        let row = sqlx::query("SELECT tx_id FROM dead_letters WHERE id = ?1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| StoreError::new(format!("replay_dead_letter lookup failed: {e}")))?;
-        let Some(row) = row else {
-            return Err(StoreError::new(format!("dead letter not found: {id}")));
-        };
-        let tx_id: String = row.try_get("tx_id").map_err(|e| {
-            StoreError::new(format!("replay_dead_letter tx_id mapping failed: {e}"))
-        })?;
+            .map_err(|e| StoreError::new(format!("replay begin failed: {e}")))?;
+        let (tx_id, raw): (String, String) =
+            sqlx::query_as("DELETE FROM dead_letters WHERE id = ?1 RETURNING tx_id, raw_message")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| StoreError::new(format!("replay claim failed: {e}")))?
+                .ok_or_else(|| StoreError::new(format!("dead letter not found: {id}")))?;
 
         let updated = sqlx::query(
-            "UPDATE transactions SET state = 'RECEIVED', completed_at = NULL WHERE tx_id = ?1",
+            "UPDATE transactions SET state = 'RECEIVED', completed_at = NULL
+             WHERE tx_id = ?1 AND state = 'POISON' AND raw_message = ?2",
         )
         .bind(&tx_id)
+        .bind(raw)
         .execute(&mut *tx)
         .await
-        .map_err(|e| StoreError::new(format!("replay_dead_letter reset failed: {e}")))?;
-        if updated.rows_affected() == 0 {
+        .map_err(|e| StoreError::new(format!("replay reset failed: {e}")))?;
+        if updated.rows_affected() != 1 {
             return Err(StoreError::new(format!(
-                "dead letter {id} references missing transaction {tx_id}"
+                "dead letter {id} has no matching POISON transaction {tx_id}"
             )));
         }
-
-        sqlx::query("DELETE FROM dead_letters WHERE id = ?1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| StoreError::new(format!("replay_dead_letter delete failed: {e}")))?;
 
         tx.commit()
             .await
@@ -840,15 +892,9 @@ mod tests {
             .expect("update expectation should work");
 
         store
-            .save_dead_letter(&DeadLetter {
-                id: "DL-1".to_string(),
-                tx_id: "2".to_string(),
-                reason: "test failure".to_string(),
-                failed_at: SystemTime::now(),
-                raw_message: "<Document/>".to_string(),
-            })
+            .poison_transaction("2", "test failure")
             .await
-            .expect("save dead letter should work");
+            .expect("save dead letter and poison transaction");
 
         let dead_letters = store
             .list_dead_letters(DeadLetterQuery {
@@ -858,9 +904,15 @@ mod tests {
             .await
             .expect("list dead letters should work");
         assert_eq!(dead_letters.len(), 1);
+        assert_eq!(dead_letters[0].id, "DL-2");
+        assert_eq!(dead_letters[0].raw_message, tx.raw_message);
+        assert_eq!(
+            store.find_by_id("2").await.unwrap().unwrap().state,
+            "POISON"
+        );
 
         store
-            .replay_dead_letter("DL-1")
+            .replay_dead_letter("DL-2")
             .await
             .expect("replay dead letter should work");
 
@@ -914,5 +966,95 @@ mod tests {
         assert_eq!(result.total, 1);
         assert_eq!(result.records[0].pipeline, "alpha");
         assert_eq!(result.records[0].state, "PREPARING");
+    }
+
+    #[tokio::test]
+    async fn in_memory_reads_do_not_block_payment_writes() {
+        let store = SqliteStore::with_pool_size("sqlite::memory:", Some(4)).unwrap();
+        let writes = async {
+            for id in 0..32 {
+                store
+                    .begin_transaction(&record(&id.to_string()))
+                    .await
+                    .unwrap();
+            }
+        };
+        let reads = async {
+            for _ in 0..32 {
+                store
+                    .count_transactions_by_states(&["RECEIVED"])
+                    .await
+                    .unwrap();
+            }
+        };
+        tokio::join!(writes, reads);
+        assert_eq!(
+            store
+                .count_transactions_by_states(&["RECEIVED"])
+                .await
+                .unwrap(),
+            32
+        );
+    }
+
+    #[tokio::test]
+    async fn only_one_caller_succeeds_when_replays_race() {
+        let store = SqliteStore::new("sqlite::memory:").unwrap();
+        store.begin_transaction(&record("race")).await.unwrap();
+        store
+            .poison_transaction("race", "test failure")
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(
+            store.replay_dead_letter("DL-race"),
+            store.replay_dead_letter("DL-race"),
+        );
+        assert_ne!(first.is_ok(), second.is_ok(), "{first:?} {second:?}");
+        assert_eq!(
+            store.find_by_id("race").await.unwrap().unwrap().state,
+            "RECEIVED"
+        );
+        assert_eq!(store.count_dead_letters(None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn replay_preserves_letter_when_payment_already_committed() {
+        let store = SqliteStore::new("sqlite::memory:").unwrap();
+        let mut record = record("race");
+        record.state = "COMMITTED".to_owned();
+        store.begin_transaction(&record).await.unwrap();
+        store
+            .save_dead_letter(&DeadLetter {
+                id: "DL-race".to_owned(),
+                tx_id: record.tx_id,
+                reason: "stale".to_owned(),
+                failed_at: SystemTime::now(),
+                raw_message: record.raw_message,
+            })
+            .await
+            .unwrap();
+        let error = store.replay_dead_letter("DL-race").await.unwrap_err();
+        assert!(error.to_string().contains("POISON"));
+        assert_eq!(
+            store.find_by_id("race").await.unwrap().unwrap().state,
+            "COMMITTED"
+        );
+        assert_eq!(store.count_dead_letters(None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn poisoning_rolls_back_when_letter_insert_fails() {
+        let store = SqliteStore::new("sqlite::memory:").unwrap();
+        store.begin_transaction(&record("rollback")).await.unwrap();
+        sqlx::query("CREATE TRIGGER reject_letter BEFORE INSERT ON dead_letters BEGIN SELECT RAISE(FAIL, 'letter rejected'); END").execute(&store.pool).await.unwrap();
+        let error = store
+            .poison_transaction("rollback", "test failure")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("dead letter insert failed"));
+        let row = store.find_by_id("rollback").await.unwrap().unwrap();
+        assert_eq!(row.state, "RECEIVED");
+        assert!(row.completed_at.is_none());
+        assert_eq!(store.count_dead_letters(None).await.unwrap(), 0);
     }
 }

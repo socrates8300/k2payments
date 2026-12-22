@@ -25,12 +25,20 @@ Use `--no-pipelines` to run admin-only.
 - `runtime.admin_auth.mode` supports `disabled`, `legacy_bearer`, or `jwt_hs256`.
 - If `runtime.admin_auth.mode = "jwt_hs256"`, set `runtime.admin_auth.jwt_hs256_secret`.
 - Channel HTTP/gRPC ingress supports `auth_mode = "disabled" | "static_bearer" | "jwt_hs256"`.
-- TCP ingress supports `idle_timeout_ms` (default 60000) to close idle
-  connections after the first frame, and shuts down promptly on signal.
+- TCP ingress requires a positive integer for `idle_timeout_ms`. The default is 60000 milliseconds after the first frame.
+- TCP servers require both `tls_cert` and `tls_key` for encrypted transport. Broker settings cannot enable encryption.
+- RabbitMQ consumers use existing queues as configured. The runtime creates missing queues as durable queues.
 - TCP client (outbound) channels are plaintext only; `tls_*` keys are rejected
   there until outbound TLS exists. Use `allow_plaintext = true` to acknowledge
   this under `enforce_secure_channels`.
 - For proxy-terminated mTLS, set `require_mtls_subject`/`auth_require_mtls_subject` and pass subject headers.
+
+## Shutdown
+
+The engine stops receiving, drains pending transactions, closes outbound channels, then flushes storage.
+An unfinished TLS handshake stops immediately. Decoded TCP frames have up to ten seconds to enter the queue.
+The engine cancels and joins unfinished tasks after 30 seconds and reports incomplete shutdown as an error.
+Check downstream receipts before retrying any payment with uncertain delivery.
 
 ## Admin endpoints
 
@@ -114,16 +122,27 @@ cargo run -p mx20022-cli -- reload --admin http://127.0.0.1:9090 --token admin
 cargo run -p mx20022-cli -- channel list --admin http://127.0.0.1:9090 --token readonly
 ```
 
-Dead-letter replay note:
-- `mxctl deadletter replay` atomically resets the transaction row to `RECEIVED`
-  (clearing `completed_at`) and deletes the dead letter. Startup recovery then
-  replays the raw message when `runtime.recover_incomplete_on_startup` is on
-  (the default). Replaying while the runtime is stopped is safe; the replay is
-  picked up on the next start.
-- `mxctl deadletter` commands are available:
-  - `mxctl deadletter list --config docs/examples/basic.toml --limit 50`
-  - `mxctl deadletter show --config docs/examples/basic.toml --id DL-1`
-  - `mxctl deadletter replay --config docs/examples/basic.toml --id DL-1`
+### Dead-letter replay
+
+Stop the runtime before replay. Use the same persistent store configuration as the service.
+SQLite keeps one connection for in-memory databases to prevent shared-cache lock failures.
+The in-memory example database does not persist across commands. File-backed databases honor `pool_size`.
+
+```bash
+mxctl deadletter list --config "$CONFIG" --limit 50
+mxctl deadletter show --config "$CONFIG" --id "$LETTER_ID"
+mxctl deadletter replay --config "$CONFIG" --id "$LETTER_ID"
+```
+
+A single write marks a transaction `POISON` and stores its dead letter.
+A failed write leaves the previous state intact. Resolve the storage error before restarting.
+Check downstream delivery before replaying a failed outbound payment.
+
+Only a matching `POISON` transaction can consume a letter. Concurrent requests have one winner.
+Replay resets the row to `RECEIVED` and clears completion time.
+Startup recovery preserves the receipt time, identifiers and previous audit entries.
+Leave `runtime.recover_incomplete_on_startup` enabled to process the payment on restart.
+Review any stale letter manually. A rejected replay leaves the letter and transaction unchanged.
 
 ## Incident checklist
 

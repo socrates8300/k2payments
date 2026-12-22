@@ -12,7 +12,7 @@ use mx20022_channels::{
     OutboundMessage,
 };
 use tokio::fs;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Clone)]
 pub struct FileInboundChannel {
@@ -23,7 +23,7 @@ pub struct FileInboundChannel {
     move_processed_to: Option<PathBuf>,
     move_failed_to: Option<PathBuf>,
     paused: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: watch::Sender<bool>,
 }
 
 impl FileInboundChannel {
@@ -44,7 +44,7 @@ impl FileInboundChannel {
             move_processed_to,
             move_failed_to,
             paused: Arc::new(AtomicBool::new(false)),
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown: watch::Sender::new(false),
         }
     }
 
@@ -109,9 +109,17 @@ impl InboundChannel for FileInboundChannel {
     }
 
     async fn run(&self, sender: mpsc::Sender<InboundMessage>) -> Result<(), ChannelError> {
-        while !self.shutdown.load(Ordering::Relaxed) {
+        let mut shutdown = self.shutdown.subscribe();
+        let mut first_poll = true;
+        while !*shutdown.borrow_and_update() {
+            if !first_poll {
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(self.poll_interval) => {}
+                }
+            }
+            first_poll = false;
             if self.paused.load(Ordering::Relaxed) {
-                tokio::time::sleep(self.poll_interval).await;
                 continue;
             }
 
@@ -127,6 +135,9 @@ impl InboundChannel for FileInboundChannel {
                 .await
                 .map_err(|e| ChannelError::new(format!("failed scanning directory: {e}")))?
             {
+                if *shutdown.borrow() {
+                    break;
+                }
                 let path = entry.path();
                 if !path.is_file() {
                     continue;
@@ -143,15 +154,13 @@ impl InboundChannel for FileInboundChannel {
                     self.handle_error_file(&path).await?;
                 }
             }
-
-            tokio::time::sleep(self.poll_interval).await;
         }
 
         Ok(())
     }
 
     async fn shutdown(&self) -> Result<(), ChannelError> {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.send_replace(true);
         Ok(())
     }
 

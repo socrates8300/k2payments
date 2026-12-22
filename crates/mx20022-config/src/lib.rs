@@ -270,15 +270,18 @@ fn validate_channel_security(
     if channel.channel_type == "file" {
         return Ok(());
     }
-    // TCP client mode has no TLS implementation (it only calls
-    // TcpStream::connect). tls_* keys there promise security the channel
-    // cannot deliver; reject them until outbound TLS exists.
-    if channel.channel_type == "tcp" && channel.mode == "client" {
-        for key in ["tls_cert", "tls_key", "tls_enabled", "tls_ca_cert"] {
-            if channel.extra.contains_key(key) {
+    if channel.channel_type == "tcp" {
+        if channel.mode == "client" {
+            if let Some(key) = channel.extra.keys().find(|key| key.starts_with("tls_")) {
                 return Err(ConfigError::Validation(format!(
-                    "channel `{channel_name}` type=`tcp` mode=`client` does not support TLS yet; \
-                     remove `{key}` (outbound TCP sends plaintext)"
+                    "channel {channel_name} type=tcp mode=client does not support TLS yet; remove {key} (outbound TCP sends plaintext)"
+                )));
+            }
+        }
+        if let Some(timeout) = channel.extra.get("idle_timeout_ms") {
+            if !matches!(timeout.as_integer(), Some(1..)) {
+                return Err(ConfigError::Validation(format!(
+                    "channel {channel_name} idle_timeout_ms must be a positive integer"
                 )));
             }
         }
@@ -288,16 +291,24 @@ fn validate_channel_security(
         .get("tls_enabled")
         .and_then(toml::Value::as_bool)
         .unwrap_or(false);
-    let has_tls_pair = matches!(
-        (
-            channel.extra.get("tls_cert").and_then(toml::Value::as_str),
-            channel.extra.get("tls_key").and_then(toml::Value::as_str),
-        ),
-        (Some(_), Some(_))
-    );
+    let has_tls_pair = ["tls_cert", "tls_key"].iter().all(|key| {
+        channel
+            .extra
+            .get(*key)
+            .and_then(toml::Value::as_str)
+            .is_some_and(|path| !path.trim().is_empty())
+    });
     if tls_enabled && !has_tls_pair {
         return Err(ConfigError::Validation(format!(
             "channel `{channel_name}` has tls_enabled=true but tls_cert/tls_key are not both set"
+        )));
+    }
+    if channel.mode == "server"
+        && !has_tls_pair
+        && (channel.extra.contains_key("tls_cert") || channel.extra.contains_key("tls_key"))
+    {
+        return Err(ConfigError::Validation(format!(
+            "channel {channel_name} requires non-empty tls_cert and tls_key together"
         )));
     }
     let allow_plaintext = channel
@@ -305,7 +316,7 @@ fn validate_channel_security(
         .get("allow_plaintext")
         .and_then(toml::Value::as_bool)
         .unwrap_or(false);
-    let secure = is_channel_secure(channel);
+    let secure = is_channel_secure(channel, has_tls_pair);
     if secure || allow_plaintext {
         return Ok(());
     }
@@ -326,37 +337,22 @@ fn validate_channel_security(
     Ok(())
 }
 
-fn is_channel_secure(channel: &ChannelSection) -> bool {
-    // TCP client mode only does TcpStream::connect; there is no TLS code
-    // path, so no configuration can make it secure.
-    if channel.channel_type == "tcp" && channel.mode == "client" {
-        return false;
+fn is_channel_secure(channel: &ChannelSection, has_tls_pair: bool) -> bool {
+    // Only count settings consumed by this transport and direction.
+    let text = |key: &str| channel.extra.get(key).and_then(toml::Value::as_str);
+    let endpoint = || text("endpoint").or_else(|| text("url")).unwrap_or_default();
+    match (channel.channel_type.as_str(), channel.mode.as_str()) {
+        ("tcp" | "http" | "grpc", "server") => has_tls_pair,
+        ("http" | "grpc", "client") => endpoint().starts_with("https://"),
+        ("amqp", "publisher" | "consumer") => {
+            text("url").is_some_and(|url| url.starts_with("amqps://"))
+        }
+        ("nats", "publisher" | "subscriber") => endpoint().starts_with("tls://"),
+        ("kafka", "producer" | "consumer") => text("security_protocol").is_some_and(|protocol| {
+            protocol.eq_ignore_ascii_case("SSL") || protocol.eq_ignore_ascii_case("SASL_SSL")
+        }),
+        _ => false,
     }
-    let has_server_tls = matches!(
-        (
-            channel.extra.get("tls_cert").and_then(toml::Value::as_str),
-            channel.extra.get("tls_key").and_then(toml::Value::as_str),
-        ),
-        (Some(_), Some(_))
-    );
-
-    let endpoint_like = channel
-        .extra
-        .get("endpoint")
-        .and_then(toml::Value::as_str)
-        .or_else(|| channel.extra.get("url").and_then(toml::Value::as_str))
-        .unwrap_or_default();
-    let uses_secure_url = endpoint_like.starts_with("https://")
-        || endpoint_like.starts_with("amqps://")
-        || endpoint_like.starts_with("tls://");
-    let kafka_secure = channel
-        .extra
-        .get("security_protocol")
-        .and_then(toml::Value::as_str)
-        .map(|value| matches!(value.to_ascii_uppercase().as_str(), "SSL" | "SASL_SSL"))
-        .unwrap_or(false);
-
-    has_server_tls || uses_secure_url || kafka_secure
 }
 
 fn default_log_level() -> String {
@@ -1110,5 +1106,52 @@ enforce_secure_channels = true"#,
 allow_plaintext = true"#,
             );
         assert!(RuntimeConfig::parse(&config).is_ok());
+    }
+
+    #[test]
+    fn rejects_unimplemented_tls_settings_on_tcp_clients() {
+        for key in ["tls_server_name", "tls_ca_file", "tls_verify"] {
+            let config =
+                TCP_CLIENT_CONFIG.replace("[[pipeline]]", &format!("{key} = true\n[[pipeline]]"));
+            let error = RuntimeConfig::parse(&config).unwrap_err();
+            assert!(error.to_string().contains(key));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_tcp_idle_timeouts() {
+        for value in ["-1", "0", "0.5", "false", "\"oops\""] {
+            let config = BASE_CONFIG.replace("\"http\"", "\"tcp\"").replace(
+                "[[pipeline]]",
+                &format!("idle_timeout_ms = {value}\n[[pipeline]]"),
+            );
+            let error = RuntimeConfig::parse(&config).unwrap_err();
+            assert!(error.to_string().contains("idle_timeout_ms"));
+        }
+    }
+
+    #[test]
+    fn server_security_requires_certificate_and_key_when_enforced() {
+        for transport in ["tcp", "http", "grpc"] {
+            let config = BASE_CONFIG
+                .replace("\"http\"", &format!("\"{transport}\""))
+                .replace("[store]", "enforce_secure_channels = true\n[store]");
+            for setting in [
+                "security_protocol = \"SSL\"",
+                "endpoint = \"https://unused\"",
+                "url = \"tls://unused\"",
+            ] {
+                let invalid = config.replace("[[pipeline]]", &format!("{setting}\n[[pipeline]]"));
+                assert!(RuntimeConfig::parse(&invalid)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("plaintext"));
+            }
+            let valid = config.replace(
+                "[[pipeline]]",
+                "tls_cert = \"cert.pem\"\ntls_key = \"key.pem\"\n[[pipeline]]",
+            );
+            RuntimeConfig::parse(&valid).expect("certificate and key");
+        }
     }
 }

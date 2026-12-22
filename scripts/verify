@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Both entry points run from the workspace root.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-verify}" in
+    gate|verify) ;;
+    *) echo "usage: scripts/verify [gate|verify]" >&2; exit 2 ;;
+esac
+
+failed=0
+check() {
+    printf '\n+ %s\n' "$*"
+    "$@" || failed=1
+}
+
+check cargo fmt --all -- --check
+check cargo clippy --workspace --all-targets --locked -- -D warnings
+check cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+if [[ ${1:-verify} == gate ]]; then
+    exit "$failed"
+fi
+
+check cargo doc --workspace --no-deps --document-private-items --locked
+check cargo deny check
+
+# Use a private socket and a fresh cluster unless a test database was supplied.
+if [[ -z ${DATABASE_URL+x} ]]; then
+    if [[ -n ${PG_BIN:-} ]]; then
+        export PATH="$PG_BIN:$PATH"
+    elif [[ -d /opt/homebrew/opt/postgresql@16/bin ]]; then
+        export PATH="/opt/homebrew/opt/postgresql@16/bin:$PATH"
+    fi
+    cluster=$(mktemp -d /tmp/mx-verify.XXXXXXXX)
+    cleanup() {
+        if [[ -f "$cluster/db/postmaster.pid" ]]; then
+            pg_ctl -D "$cluster/db" -m fast -w stop || return 1
+        fi
+        rm -rf -- "$cluster"
+    }
+    trap cleanup EXIT
+    initdb --no-locale --encoding=UTF8 --auth-local=trust --auth-host=reject -U mx_test -D "$cluster/db" >/dev/null
+    pg_ctl -D "$cluster/db" -l "$cluster/postgres.log" -o "-h '' -k $cluster -p 5432" -w start
+    export DATABASE_URL="postgresql://mx_test@localhost:5432/postgres?host=$cluster"
+fi
+: "${DATABASE_URL:?Set DATABASE_URL to a PostgreSQL test database or unset it to start a temporary cluster}"
+check cargo test --workspace --locked --all-targets --no-fail-fast
+check cargo test --workspace --locked --all-targets --all-features --no-fail-fast
+check cargo llvm-cov --workspace --locked --summary-only --fail-under-lines 60
+exit "$failed"

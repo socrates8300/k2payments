@@ -1,25 +1,11 @@
-# CLA Setup Checklist
+# Manual contributor license agreement check
 
-Use this checklist before making the repository public.
+Check every external contributor before merging a pull request.
 
-## 1. Install CLA Assistant / Contributor Assistant
+1. Check the account against [recorded signatures](../../.github/cla-signatures/version1/cla.json) for the current [agreement](ICLA.md).
+2. For a missing signature, ask the contributor to read the agreement and post the [signing phrase](../../CONTRIBUTING.md#cla-requirement).
+3. Verify the comment came from the contributor’s own account.
+4. Record the account, date, agreement version and comment link in the signature register.
+5. Record the verification on the pull request. Hold the merge until every external contributor has signed.
 
-- Install the CLA Assistant GitHub app (or contributor-assistant workflow equivalent) on this repository.
-- Ensure pull requests receive a required CLA status check.
-
-## 2. Ensure workflow is active
-
-This repository includes `.github/workflows/cla.yml` with automated signature handling.
-
-## 3. Branch protection
-
-Add `CLA` (or the exact job name from workflow runs) as a required status check on the default branch.
-
-## 4. Contributor UX
-
-- Keep `docs/legal/ICLA.md` current.
-- Keep `CONTRIBUTING.md` pointing to CLA requirements.
-
-## 5. Audit
-
-Periodically verify `.github/cla-signatures/version1/cla.json` exists and includes expected signers.
+The local code checks do not verify signatures. Keep historical signatures and links intact.

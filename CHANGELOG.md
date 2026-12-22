@@ -11,7 +11,7 @@ All notable changes to this project will be documented in this file.
 - `tls_enabled=true` without both `tls_cert` and `tls_key` is now a config error. TCP security is derived from the cert/key pair, not the flag alone.
 - TCP client (outbound) channels are never counted as secure: they have no TLS implementation, and `tls_*` keys on them are rejected until outbound TLS exists.
 - Admin `jwt_hs256` rejects empty role lists. Unknown `admin_auth.mode` strings fail closed instead of becoming `disabled`.
-- Coverage floor stays at 60 until a fresh llvm-cov measurement.
+- The local verification gate enforces a 60% line coverage floor.
 
 ### Added
 - New root documentation set:
@@ -54,11 +54,16 @@ All notable changes to this project will be documented in this file.
 - gRPC/admin protobuf build scripts now use vendored `protoc` binaries for CI portability.
 
 ### Fixed
-- Engine shutdown now drains in-flight transactions before closing outbound channels, so sends accepted with 202 are no longer refused mid-flight; outbound flush happens after the drain and before the store flush.
-- Finished per-message tasks are reaped as they complete (no unbounded `JoinSet` growth), and task panics are logged when they happen instead of at shutdown.
-- Every `process()` path that marks a transaction POISON (outbound send failure, pipeline timeout, poisoned participant outcome) now saves a dead letter, so the raw message survives for `mxctl deadletter replay`.
-- TCP inbound shutdown is watch-based: idle listeners and open connections exit promptly instead of holding the engine drain for the full 30s limit.
-- TCP inbound applies a configurable idle timeout (`idle_timeout_ms`, default 60s) to frame reads after the first, so idle clients cannot hold all 256 connection slots.
+- Poisoning and dead-letter creation now commit together. Replay rejects stale letters and concurrent duplicate claims.
+- Recovery preserves receipt times, identifiers and audit entries. Poisoned retries count as failed and dead-lettered.
+- In-memory SQLite keeps one connection open so concurrent reads cannot reject payment writes.
+- Outbound errors omit sensitive endpoint details. Secure server validation requires a certificate and key.
+- Shutdown interrupts idle listeners and incomplete handshakes. Decoded TCP frames drain within a deadline.
+- RabbitMQ consumers preserve existing queue settings and create durable queues when missing.
+- Local verification runs PostgreSQL tests in isolated schemas and enforces the existing coverage floor.
+- The engine finishes or cancels message tasks before closing outbound channels and flushing storage.
+- The runtime reaps completed tasks continuously. A drain timeout now returns an error.
+- TCP ingress accepts a positive `idle_timeout_ms` for later frame reads. The default is 60 seconds.
 - Dependency advisories cleared via `cargo update` (rustls, rustls-webpki, h2, serde_json, url, webpki-roots, libz-sys, zstd-sys, hyper) and sqlx 0.9 (libsqlite3-sys >= 0.39). curve25519-dalek remains upstream-blocked via async-nats; its AVX-512-only advisory is unreachable on the pinned stable toolchain (documented in `deny.toml`).
 - Toolchain pinned to 1.98.0 so clippy/rustc drift cannot break the gate; `result_large_err` allowed on generated tonic modules and the gRPC authorize helper, and `tonic::Status` boxed in `mxctl` errors.
 
