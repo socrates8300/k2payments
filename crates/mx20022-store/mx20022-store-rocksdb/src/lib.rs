@@ -415,14 +415,40 @@ impl Store for RocksDbStore {
         let id = id.to_string();
         let key = format!("dl:{id}");
         run_blocking(move || {
-            let exists = db
+            let raw = db
                 .get(&key)
                 .map_err(|e| StoreError::new(format!("rocksdb get failed: {e}")))?;
-            if exists.is_none() {
+            let Some(bytes) = raw else {
                 return Err(StoreError::new(format!("dead letter not found: {id}")));
-            }
-            db.delete(&key)
-                .map_err(|e| StoreError::new(format!("rocksdb delete failed: {e}")))?;
+            };
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| StoreError::new(format!("dead letter decode failed: {e}")))?;
+            let letter = dead_letter_from_value(&value)?;
+
+            // Replay is a single atomic WriteBatch: reset the transaction row
+            // to RECEIVED (so startup recovery picks it up) and consume the
+            // dead letter. Deleting the letter alone would lose the raw
+            // message.
+            let existing = load_tx_by_id(&db, &letter.tx_id)?.ok_or_else(|| {
+                StoreError::new(format!(
+                    "dead letter {id} references missing transaction {}",
+                    letter.tx_id
+                ))
+            })?;
+            let mut updated = existing.clone();
+            updated.state = "RECEIVED".to_string();
+            updated.completed_at = None;
+
+            let mut batch = WriteBatch::default();
+            remove_transaction_indexes(&mut batch, &existing);
+            let data = serde_json::to_vec(&transaction_to_value(&updated))
+                .map_err(|e| StoreError::new(format!("value encode failed: {e}")))?;
+            batch.put(tx_key(&updated.tx_id).as_bytes(), data);
+            insert_transaction_indexes(&mut batch, &updated);
+            batch.delete(key.as_bytes());
+
+            db.write(batch)
+                .map_err(|e| StoreError::new(format!("rocksdb batch write failed: {e}")))?;
             Ok(())
         })
         .await
@@ -725,7 +751,10 @@ mod tests {
     use std::collections::HashMap;
     use std::time::SystemTime;
 
-    use mx20022_store::{Outcome, Store, StoreQuery, TransactionRecord, TransactionUpdate};
+    use mx20022_store::{
+        DeadLetter, DeadLetterQuery, Outcome, Store, StoreQuery, TransactionRecord,
+        TransactionUpdate,
+    };
     use tempfile::TempDir;
 
     use super::RocksDbStore;
@@ -868,5 +897,114 @@ mod tests {
             .expect("query");
         assert_eq!(committed.total, 1);
         assert_eq!(committed.records[0].tx_id, "tx-1");
+    }
+
+    #[tokio::test]
+    async fn replay_dead_letter_resets_row_and_state_index() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = RocksDbStore::open(dir.path().to_string_lossy().to_string()).expect("store");
+
+        store
+            .begin_transaction(&sample_record("tx-rp", "RECEIVED", "p1"))
+            .await
+            .expect("begin");
+        store
+            .complete_transaction("tx-rp", Outcome::Poison)
+            .await
+            .expect("poison");
+        store
+            .save_dead_letter(&DeadLetter {
+                id: "DL-tx-rp".to_string(),
+                tx_id: "tx-rp".to_string(),
+                reason: "outbound delivery failed".to_string(),
+                failed_at: SystemTime::now(),
+                raw_message: "<Document/>".to_string(),
+            })
+            .await
+            .expect("save dead letter");
+
+        store
+            .replay_dead_letter("DL-tx-rp")
+            .await
+            .expect("replay should succeed");
+
+        let record = store
+            .find_by_id("tx-rp")
+            .await
+            .expect("find")
+            .expect("record must survive replay");
+        assert_eq!(record.state, "RECEIVED");
+        assert!(record.completed_at.is_none());
+        assert_eq!(record.raw_message, "<Document/>");
+
+        let letters = store
+            .list_dead_letters(DeadLetterQuery {
+                pipeline: None,
+                limit: None,
+            })
+            .await
+            .expect("list");
+        assert!(letters.is_empty(), "replayed letter must be consumed");
+
+        // The state index must move with the row so recovery queries see it.
+        let received = store
+            .query(StoreQuery {
+                pipeline: None,
+                message_type: None,
+                state: Some("RECEIVED".to_string()),
+                since: None,
+                until: None,
+                limit: None,
+            })
+            .await
+            .expect("query");
+        assert_eq!(received.total, 1);
+        let poison = store
+            .query(StoreQuery {
+                pipeline: None,
+                message_type: None,
+                state: Some("POISON".to_string()),
+                since: None,
+                until: None,
+                limit: None,
+            })
+            .await
+            .expect("query");
+        assert_eq!(poison.total, 0);
+    }
+
+    #[tokio::test]
+    async fn replay_dead_letter_keeps_letter_when_transaction_row_missing() {
+        // RocksDB has no foreign keys, so an orphan letter is possible.
+        // Replay must fail without consuming the letter.
+        let dir = TempDir::new().expect("tempdir");
+        let store = RocksDbStore::open(dir.path().to_string_lossy().to_string()).expect("store");
+
+        store
+            .save_dead_letter(&DeadLetter {
+                id: "DL-ORPHAN".to_string(),
+                tx_id: "TX-MISSING".to_string(),
+                reason: "orphan".to_string(),
+                failed_at: SystemTime::now(),
+                raw_message: "<Document/>".to_string(),
+            })
+            .await
+            .expect("save dead letter");
+
+        let result = store.replay_dead_letter("DL-ORPHAN").await;
+        assert!(result.is_err(), "missing transaction row must fail replay");
+
+        let letters = store
+            .list_dead_letters(DeadLetterQuery {
+                pipeline: None,
+                limit: None,
+            })
+            .await
+            .expect("list");
+        assert_eq!(
+            letters.len(),
+            1,
+            "failed replay must not consume the letter"
+        );
     }
 }

@@ -12,6 +12,10 @@ use crate::controller::{AdminController, AdminControllerError};
 use crate::rate_limit::AdminRateLimiter;
 use crate::tls::TlsConfig;
 
+// tonic::Status is inherently large (>=176 bytes) and the generated client/
+// server signatures return it by value; the lint cannot be satisfied without
+// changing tonic's API, so allow it on the generated module only.
+#[allow(clippy::result_large_err)]
 pub mod proto {
     tonic::include_proto!("mx20022.runtime.admin.v1");
 }
@@ -134,6 +138,9 @@ impl proto::admin_service_server::AdminService for AdminGrpcService {
 }
 
 impl AdminGrpcService {
+    // Returns tonic::Status directly to match the gRPC handler signatures;
+    // boxing it here would only add an allocation on every auth check.
+    #[allow(clippy::result_large_err)]
     async fn authorize<T>(
         &self,
         request: &Request<T>,

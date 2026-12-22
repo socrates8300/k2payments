@@ -143,7 +143,7 @@ async fn status_command(args: &[String]) -> Result<(), CliError> {
         let payload = client
             .get_status(())
             .await
-            .map_err(CliError::GrpcStatus)?
+            .map_err(|status| CliError::GrpcStatus(Box::new(status)))?
             .into_inner();
         println!(
             "runtime={} store={} pipelines={} channels={}",
@@ -258,7 +258,7 @@ async fn reload_command(args: &[String]) -> Result<(), CliError> {
         let payload = client
             .reload(())
             .await
-            .map_err(CliError::GrpcStatus)?
+            .map_err(|status| CliError::GrpcStatus(Box::new(status)))?
             .into_inner();
         println!("reloaded={} details={}", payload.reloaded, payload.details);
         return Ok(());
@@ -327,7 +327,7 @@ async fn channel_list_command(args: &[String]) -> Result<(), CliError> {
         let payload = client
             .get_status(())
             .await
-            .map_err(CliError::GrpcStatus)?
+            .map_err(|status| CliError::GrpcStatus(Box::new(status)))?
             .into_inner();
 
         if payload.channels.is_empty() {
@@ -737,7 +737,7 @@ enum CliError {
     #[error(transparent)]
     GrpcTransport(#[from] tonic::transport::Error),
     #[error(transparent)]
-    GrpcStatus(#[from] tonic::Status),
+    GrpcStatus(#[from] Box<tonic::Status>),
     #[error("admin request failed for {url} with status={status}: {body}")]
     AdminHttp {
         url: String,

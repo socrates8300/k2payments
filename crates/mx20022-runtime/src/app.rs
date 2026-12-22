@@ -343,6 +343,12 @@ impl RuntimeApp {
                             .complete_transaction(&tx.tx_id, mx20022_store::Outcome::Poison)
                             .await
                             .map_err(RuntimeBuildError::Store)?;
+                        self.save_poison_dead_letter(
+                            &tx.tx_id,
+                            &tx.raw_message,
+                            &format!("pipeline timeout after {timeout_ms}ms"),
+                        )
+                        .await;
                         let duration_seconds = started
                             .elapsed()
                             .unwrap_or_else(|_| Duration::from_secs(0))
@@ -411,6 +417,18 @@ impl RuntimeApp {
             .await
             .map_err(RuntimeBuildError::Store)?;
 
+        // Every POISON exit (outbound send failure or a poisoned participant
+        // outcome) must preserve the raw message for operator replay; the
+        // terminal row alone is never retried by startup recovery.
+        if report.outcome == mx20022_runtime_core::transaction_manager::Outcome::Poison {
+            let reason = match outbound_error.as_deref() {
+                Some(error) => format!("outbound delivery failed: {error}"),
+                None => "pipeline outcome poison".to_string(),
+            };
+            self.save_poison_dead_letter(&tx.tx_id, &tx.raw_message, &reason)
+                .await;
+        }
+
         if report.outcome == mx20022_runtime_core::transaction_manager::Outcome::Committed {
             if let Some(key) = ctx.get_or_none::<CorrelationLookupKey>("correlation.lookup_key") {
                 self.correlation
@@ -448,20 +466,37 @@ impl RuntimeApp {
         Ok(report)
     }
 
+    /// Persist a dead letter for a transaction that process() marks POISON,
+    /// so the raw message survives for operator replay (`mxctl deadletter
+    /// replay`). Best-effort: a save failure is logged and never masks the
+    /// processing error that caused the poison.
+    async fn save_poison_dead_letter(&self, tx_id: &str, raw_message: &str, reason: &str) {
+        if let Err(error) = self
+            .store
+            .save_dead_letter(&DeadLetter {
+                id: format!("DL-{tx_id}"),
+                tx_id: tx_id.to_string(),
+                reason: reason.to_string(),
+                failed_at: SystemTime::now(),
+                raw_message: raw_message.to_string(),
+            })
+            .await
+        {
+            tracing::error!(
+                tx_id = %tx_id,
+                error = %error,
+                "failed to save dead letter for poisoned transaction"
+            );
+        }
+    }
+
     pub async fn recover_incomplete_transactions(
         &self,
         limit: usize,
     ) -> Result<RecoveryReport, RuntimeBuildError> {
         let mut report = RecoveryReport::default();
-        let states = [
-            "RECEIVED",
-            "PREPARING",
-            "PREPARED",
-            "COMMITTING",
-            "ABORTING",
-        ];
 
-        for state in states {
+        for state in RECOVERY_STATES {
             let remaining = limit.saturating_sub(report.attempted);
             if remaining == 0 {
                 break;
@@ -1511,6 +1546,20 @@ participants = [
             .expect("lookup")
             .expect("record");
         assert_eq!(record.state, "POISON");
+
+        // The raw message must survive in the dead-letter store for replay.
+        let letters = app
+            .store_handle()
+            .list_dead_letters(mx20022_store::DeadLetterQuery {
+                pipeline: None,
+                limit: Some(10),
+            })
+            .await
+            .expect("list dead letters");
+        assert_eq!(letters.len(), 1);
+        assert_eq!(letters[0].tx_id, "TX-OUT-1");
+        assert_eq!(letters[0].raw_message, "<Document/>");
+        assert!(letters[0].reason.contains("outbound delivery failed"));
     }
 
     const RECOVERY_CONFIG: &str = r#"
@@ -1642,17 +1691,78 @@ participants = [
     }
 
     #[test]
-    fn recovery_quarantine_skips_terminal_and_retryable_errors() {
+    fn recovery_quarantine_skips_terminal_and_outbound_errors() {
         use super::{recovery_should_quarantine, RuntimeBuildError};
 
         let permanent = RuntimeBuildError::UnknownPipeline("missing".to_string());
-        let retryable = RuntimeBuildError::Outbound("downstream down".to_string());
+        // Outbound failures are not quarantined *here* because process()
+        // already marked the row POISON and saved its dead letter; recovery
+        // must not double-quarantine or re-poison a terminal row.
+        let outbound_failure = RuntimeBuildError::Outbound("downstream down".to_string());
 
         assert!(recovery_should_quarantine("PREPARING", &permanent));
         assert!(!recovery_should_quarantine("COMMITTED", &permanent));
         assert!(!recovery_should_quarantine("POISON", &permanent));
-        assert!(!recovery_should_quarantine("PREPARING", &retryable));
-        assert!(!recovery_should_quarantine("COMMITTING", &retryable));
+        assert!(!recovery_should_quarantine("PREPARING", &outbound_failure));
+        assert!(!recovery_should_quarantine("COMMITTING", &outbound_failure));
+    }
+
+    #[tokio::test]
+    async fn recovery_with_unavailable_downstream_dead_letters_and_stops_replaying() {
+        // Review probe: recovery replays into a pipeline whose outbound is
+        // down. process() poisons the row AND saves a dead letter, so the
+        // raw message survives and the row never replays again.
+        let config = RuntimeConfig::parse(OUTBOUND_CONFIG).expect("config should parse");
+        let app = RuntimeApp::from_config(&config)
+            .await
+            .expect("app should build");
+
+        let store: Arc<dyn Store> = app.store_handle();
+        store
+            .begin_transaction(&TransactionRecord {
+                tx_id: "TX-REC-OUT".to_string(),
+                pipeline: "outbound".to_string(),
+                source_channel: "http-in".to_string(),
+                message_type: "pacs.008".to_string(),
+                raw_message: "<Document/>".to_string(),
+                state: "PREPARING".to_string(),
+                received_at: SystemTime::now(),
+                completed_at: None,
+                key_fields: HashMap::new(),
+            })
+            .await
+            .expect("seed tx should succeed");
+
+        let report = app
+            .recover_incomplete_transactions(10)
+            .await
+            .expect("recovery should run");
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.failed, 1);
+
+        let updated = store
+            .find_by_id("TX-REC-OUT")
+            .await
+            .expect("lookup")
+            .expect("record");
+        assert_eq!(updated.state, "POISON");
+
+        let letters = store
+            .list_dead_letters(mx20022_store::DeadLetterQuery {
+                pipeline: None,
+                limit: Some(10),
+            })
+            .await
+            .expect("list dead letters");
+        assert_eq!(letters.len(), 1, "failed recovery must leave a dead letter");
+        assert_eq!(letters[0].tx_id, "TX-REC-OUT");
+        assert_eq!(letters[0].raw_message, "<Document/>");
+
+        let second = app
+            .recover_incomplete_transactions(10)
+            .await
+            .expect("recovery should run");
+        assert_eq!(second.attempted, 0, "poisoned tx should not replay");
     }
 
     #[tokio::test]
@@ -1859,6 +1969,20 @@ participants = [
             .expect("lookup")
             .expect("record");
         assert_eq!(record.state, "POISON");
+
+        // Timeout-poisoned transactions keep their raw message for replay.
+        let letters = app
+            .store_handle()
+            .list_dead_letters(mx20022_store::DeadLetterQuery {
+                pipeline: None,
+                limit: Some(10),
+            })
+            .await
+            .expect("list dead letters");
+        assert_eq!(letters.len(), 1);
+        assert_eq!(letters[0].tx_id, "TX-TO-1");
+        assert_eq!(letters[0].raw_message, "<Document/>");
+        assert!(letters[0].reason.contains("timeout"));
     }
 
     const CORRELATION_MATCH_CONFIG: &str = r#"

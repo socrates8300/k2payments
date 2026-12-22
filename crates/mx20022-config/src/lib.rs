@@ -270,6 +270,19 @@ fn validate_channel_security(
     if channel.channel_type == "file" {
         return Ok(());
     }
+    // TCP client mode has no TLS implementation (it only calls
+    // TcpStream::connect). tls_* keys there promise security the channel
+    // cannot deliver; reject them until outbound TLS exists.
+    if channel.channel_type == "tcp" && channel.mode == "client" {
+        for key in ["tls_cert", "tls_key", "tls_enabled", "tls_ca_cert"] {
+            if channel.extra.contains_key(key) {
+                return Err(ConfigError::Validation(format!(
+                    "channel `{channel_name}` type=`tcp` mode=`client` does not support TLS yet; \
+                     remove `{key}` (outbound TCP sends plaintext)"
+                )));
+            }
+        }
+    }
     let tls_enabled = channel
         .extra
         .get("tls_enabled")
@@ -314,6 +327,11 @@ fn validate_channel_security(
 }
 
 fn is_channel_secure(channel: &ChannelSection) -> bool {
+    // TCP client mode only does TcpStream::connect; there is no TLS code
+    // path, so no configuration can make it secure.
+    if channel.channel_type == "tcp" && channel.mode == "client" {
+        return false;
+    }
     let has_server_tls = matches!(
         (
             channel.extra.get("tls_cert").and_then(toml::Value::as_str),
@@ -1000,6 +1018,97 @@ channel_in = "http-in"
 participants = [{ name = "message-logger" }]
 "#
         .to_string();
+        assert!(RuntimeConfig::parse(&config).is_ok());
+    }
+
+    const TCP_CLIENT_CONFIG: &str = r#"
+[runtime]
+name = "runtime"
+instance_id = "local"
+
+[store]
+backend = "sqlite"
+url = "sqlite::memory:"
+
+[channels.http-in]
+type = "http"
+mode = "server"
+bind = "127.0.0.1:0"
+allow_plaintext = true
+
+[channels.tcp-out]
+type = "tcp"
+mode = "client"
+endpoint = "127.0.0.1:7002"
+
+[[pipeline]]
+name = "demo"
+channel_in = "http-in"
+channel_out = "tcp-out"
+participants = [{ name = "message-logger" }]
+"#;
+
+    #[test]
+    fn tcp_client_with_tls_pair_is_rejected() {
+        // The TCP client only calls TcpStream::connect; a cert/key pair must
+        // not be accepted as a promise of TLS it cannot deliver.
+        let config = TCP_CLIENT_CONFIG.replace(
+            r#"endpoint = "127.0.0.1:7002""#,
+            r#"endpoint = "127.0.0.1:7002"
+tls_cert = "/tmp/cert.pem"
+tls_key = "/tmp/key.pem""#,
+        );
+        let err = RuntimeConfig::parse(&config)
+            .expect_err("tcp client tls keys must be rejected")
+            .to_string();
+        assert!(err.contains("does not support TLS"), "got: {err}");
+    }
+
+    #[test]
+    fn tcp_client_is_never_secure_under_enforce_secure_channels() {
+        let config = TCP_CLIENT_CONFIG.replace(
+            r#"instance_id = "local""#,
+            r#"instance_id = "local"
+enforce_secure_channels = true"#,
+        );
+        let err = RuntimeConfig::parse(&config)
+            .expect_err("plaintext tcp client must fail enforcement")
+            .to_string();
+        assert!(err.contains("plaintext"), "got: {err}");
+    }
+
+    #[test]
+    fn tcp_client_tls_url_scheme_is_never_secure() {
+        // Even a tls:// endpoint must not count: the client ignores schemes.
+        let config = TCP_CLIENT_CONFIG
+            .replace(
+                r#"instance_id = "local""#,
+                r#"instance_id = "local"
+enforce_secure_channels = true"#,
+            )
+            .replace(
+                r#"endpoint = "127.0.0.1:7002""#,
+                r#"endpoint = "tls://127.0.0.1:7002""#,
+            );
+        let err = RuntimeConfig::parse(&config)
+            .expect_err("tls:// scheme must not make tcp client secure")
+            .to_string();
+        assert!(err.contains("plaintext"), "got: {err}");
+    }
+
+    #[test]
+    fn tcp_client_accepts_explicit_plaintext_exception() {
+        let config = TCP_CLIENT_CONFIG
+            .replace(
+                r#"instance_id = "local""#,
+                r#"instance_id = "local"
+enforce_secure_channels = true"#,
+            )
+            .replace(
+                r#"endpoint = "127.0.0.1:7002""#,
+                r#"endpoint = "127.0.0.1:7002"
+allow_plaintext = true"#,
+            );
         assert!(RuntimeConfig::parse(&config).is_ok());
     }
 }

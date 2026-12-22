@@ -172,6 +172,10 @@ pub trait Store: Send + Sync {
             .await?
             .len())
     }
+    /// Consume a dead letter for replay: atomically reset its transaction
+    /// row to RECEIVED (clearing completed_at) and delete the letter, so
+    /// startup recovery replays the raw message. Errors if the letter or
+    /// its transaction row is missing.
     async fn replay_dead_letter(&self, id: &str) -> Result<(), StoreError>;
 
     async fn count_transactions_by_states(&self, states: &[&str]) -> Result<usize, StoreError> {

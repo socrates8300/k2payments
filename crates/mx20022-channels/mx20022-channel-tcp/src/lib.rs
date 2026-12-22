@@ -18,11 +18,14 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_MAX_INFLIGHT: usize = 256;
+/// Default idle timeout for frame reads after the first. Bounds how long an
+/// idle client can hold one of the TCP_MAX_INFLIGHT connection slots.
+pub const TCP_DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy)]
 pub enum TcpFraming {
@@ -42,21 +45,27 @@ pub struct TcpInboundConfig {
     /// otherwise the shared secret traverses the wire in cleartext.
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
+    /// Idle timeout applied to every frame read after the first, so idle
+    /// clients cannot hold connection slots indefinitely.
+    pub idle_timeout: Duration,
 }
 
 #[derive(Clone)]
 pub struct TcpInboundChannel {
     config: TcpInboundConfig,
     paused: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 impl TcpInboundChannel {
     pub fn new(config: TcpInboundConfig) -> Self {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
             config,
             paused: Arc::new(AtomicBool::new(false)),
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_tx: Arc::new(shutdown_tx),
+            shutdown_rx,
         }
     }
 }
@@ -96,17 +105,32 @@ impl InboundChannel for TcpInboundChannel {
             ChannelError::new(format!("tcp bind failed on {}: {e}", self.config.bind))
         })?;
         let inflight = Arc::new(Semaphore::new(TCP_MAX_INFLIGHT));
+        let mut shutdown_rx = self.shutdown_rx.clone();
 
-        while !self.shutdown.load(Ordering::Relaxed) {
+        loop {
+            if *shutdown_rx.borrow_and_update() {
+                break;
+            }
             if self.paused.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
 
-            let (stream, _) = listener
-                .accept()
-                .await
-                .map_err(|e| ChannelError::new(format!("tcp accept failed: {e}")))?;
+            // Watch the shutdown signal alongside accept(): an idle listener
+            // must exit promptly instead of waiting for the next connection.
+            let stream = tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow_and_update() {
+                        break;
+                    }
+                    continue;
+                }
+                accepted = listener.accept() => {
+                    accepted
+                        .map_err(|e| ChannelError::new(format!("tcp accept failed: {e}")))?
+                        .0
+                }
+            };
 
             let Ok(permit) = inflight.clone().try_acquire_owned() else {
                 tracing::warn!("tcp inbound at concurrency limit; dropping connection");
@@ -118,6 +142,8 @@ impl InboundChannel for TcpInboundChannel {
             let content_type = self.config.content_type.clone();
             let auth_token = self.config.auth_token.clone();
             let acceptor = acceptor.clone();
+            let conn_shutdown = self.shutdown_rx.clone();
+            let idle_timeout = self.config.idle_timeout;
             tokio::spawn(async move {
                 let _permit = permit;
                 let result = match acceptor {
@@ -130,6 +156,8 @@ impl InboundChannel for TcpInboundChannel {
                                     content_type,
                                     auth_token,
                                     sender,
+                                    conn_shutdown,
+                                    idle_timeout,
                                 )
                                 .await
                             }
@@ -140,7 +168,16 @@ impl InboundChannel for TcpInboundChannel {
                         }
                     }
                     None => {
-                        process_connection(stream, framing, content_type, auth_token, sender).await
+                        process_connection(
+                            stream,
+                            framing,
+                            content_type,
+                            auth_token,
+                            sender,
+                            conn_shutdown,
+                            idle_timeout,
+                        )
+                        .await
                     }
                 };
                 if let Err(error) = result {
@@ -153,13 +190,13 @@ impl InboundChannel for TcpInboundChannel {
     }
 
     async fn shutdown(&self) -> Result<(), ChannelError> {
-        self.shutdown.store(true, Ordering::Relaxed);
+        let _ = self.shutdown_tx.send(true);
         Ok(())
     }
 
     async fn health(&self) -> Result<ChannelHealth, ChannelError> {
         Ok(ChannelHealth {
-            ok: !self.shutdown.load(Ordering::Relaxed),
+            ok: !*self.shutdown_rx.borrow(),
             message: Some(if self.paused.load(Ordering::Relaxed) {
                 "paused".to_string()
             } else {
@@ -271,6 +308,8 @@ async fn process_connection<S>(
     content_type: String,
     auth_token: Option<SecretString>,
     sender: mpsc::Sender<InboundMessage>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    idle_timeout: Duration,
 ) -> Result<(), ChannelError>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
@@ -279,44 +318,83 @@ where
         TcpFraming::LengthPrefixed => {
             let mut stream = stream;
             if let Some(expected) = auth_token.as_ref().map(ExposeSecret::expose_secret) {
-                let auth_frame = first_frame_timeout(read_length_prefixed(&mut stream)).await?;
+                let Some(auth_frame) = frame_read(
+                    &mut shutdown_rx,
+                    TCP_IO_TIMEOUT,
+                    "tcp first frame timed out",
+                    read_length_prefixed(&mut stream),
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
                 let presented = decode_utf8_payload(&auth_frame)?;
                 if !constant_time_eq(presented.trim(), expected) {
                     return Err(ChannelError::new("tcp auth failed"));
                 }
             } else {
-                let frame = first_frame_timeout(read_length_prefixed(&mut stream)).await?;
-                sender
-                    .send(InboundMessage {
+                let Some(frame) = frame_read(
+                    &mut shutdown_rx,
+                    TCP_IO_TIMEOUT,
+                    "tcp first frame timed out",
+                    read_length_prefixed(&mut stream),
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
+                send_inbound(
+                    &sender,
+                    &mut shutdown_rx,
+                    InboundMessage {
                         raw: decode_utf8_payload(&frame)?,
                         content_type: content_type.clone(),
-                    })
-                    .await
-                    .map_err(|e| ChannelError::new(format!("inbound queue send failed: {e}")))?;
+                    },
+                )
+                .await?;
             }
             loop {
-                let frame = read_length_prefixed(&mut stream).await?;
-                sender
-                    .send(InboundMessage {
+                let Some(frame) = frame_read(
+                    &mut shutdown_rx,
+                    idle_timeout,
+                    "tcp idle timeout",
+                    read_length_prefixed(&mut stream),
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
+                send_inbound(
+                    &sender,
+                    &mut shutdown_rx,
+                    InboundMessage {
                         raw: decode_utf8_payload(&frame)?,
                         content_type: content_type.clone(),
-                    })
-                    .await
-                    .map_err(|e| ChannelError::new(format!("inbound queue send failed: {e}")))?;
+                    },
+                )
+                .await?;
             }
         }
         TcpFraming::Delimiter(delimiter) => {
             let mut reader = BufReader::new(stream);
             if let Some(expected) = auth_token.as_ref().map(ExposeSecret::expose_secret) {
                 let mut auth_buf = Vec::new();
-                let bytes = first_frame_timeout(async {
-                    (&mut reader)
-                        .take(MAX_FRAME_SIZE as u64 + 1)
-                        .read_until(delimiter, &mut auth_buf)
-                        .await
-                        .map_err(|e| ChannelError::new(format!("tcp read_until failed: {e}")))
-                })
-                .await?;
+                let Some(bytes) = frame_read(
+                    &mut shutdown_rx,
+                    TCP_IO_TIMEOUT,
+                    "tcp first frame timed out",
+                    async {
+                        (&mut reader)
+                            .take(MAX_FRAME_SIZE as u64 + 1)
+                            .read_until(delimiter, &mut auth_buf)
+                            .await
+                            .map_err(|e| ChannelError::new(format!("tcp read_until failed: {e}")))
+                    },
+                )
+                .await?
+                else {
+                    return Ok(());
+                };
                 if bytes == 0 {
                     return Err(ChannelError::new("tcp auth failed"));
                 }
@@ -338,11 +416,16 @@ where
                         .await
                         .map_err(|e| ChannelError::new(format!("tcp read_until failed: {e}")))
                 };
-                let bytes = if first_payload {
+                let (timeout, timeout_message) = if first_payload {
                     first_payload = false;
-                    first_frame_timeout(read).await?
+                    (TCP_IO_TIMEOUT, "tcp first frame timed out")
                 } else {
-                    read.await?
+                    (idle_timeout, "tcp idle timeout")
+                };
+                let Some(bytes) =
+                    frame_read(&mut shutdown_rx, timeout, timeout_message, read).await?
+                else {
+                    return Ok(());
                 };
                 if bytes == 0 {
                     return Ok(());
@@ -356,25 +439,66 @@ where
                 if buf.last().copied() == Some(delimiter) {
                     let _ = buf.pop();
                 }
-                sender
-                    .send(InboundMessage {
+                send_inbound(
+                    &sender,
+                    &mut shutdown_rx,
+                    InboundMessage {
                         raw: decode_utf8_payload(&buf)?,
                         content_type: content_type.clone(),
-                    })
-                    .await
-                    .map_err(|e| ChannelError::new(format!("inbound queue send failed: {e}")))?;
+                    },
+                )
+                .await?;
             }
         }
     }
 }
 
-async fn first_frame_timeout<F, T>(op: F) -> Result<T, ChannelError>
+/// Resolves when the shutdown watch flips to true (or its sender drops), so
+/// connection tasks stop reading and release their queue sender promptly.
+async fn shutdown_signal(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Read one frame with both a timeout and the shutdown signal. Returns
+/// Ok(None) when shutdown wins the race, so the caller can exit cleanly.
+async fn frame_read<F, T>(
+    shutdown_rx: &mut watch::Receiver<bool>,
+    timeout: Duration,
+    timeout_message: &'static str,
+    op: F,
+) -> Result<Option<T>, ChannelError>
 where
     F: std::future::Future<Output = Result<T, ChannelError>>,
 {
-    tokio::time::timeout(TCP_IO_TIMEOUT, op)
-        .await
-        .map_err(|_| ChannelError::new("tcp first frame timed out"))?
+    tokio::select! {
+        _ = shutdown_signal(shutdown_rx) => Ok(None),
+        result = tokio::time::timeout(timeout, op) => match result {
+            Ok(value) => value.map(Some),
+            Err(_) => Err(ChannelError::new(timeout_message)),
+        },
+    }
+}
+
+/// Enqueue a message, aborting cleanly if shutdown fires while the queue is
+/// full (otherwise a blocked send would hold the sender open past shutdown).
+async fn send_inbound(
+    sender: &mpsc::Sender<InboundMessage>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    message: InboundMessage,
+) -> Result<(), ChannelError> {
+    tokio::select! {
+        _ = shutdown_signal(shutdown_rx) => Ok(()),
+        result = sender.send(message) => {
+            result.map_err(|e| ChannelError::new(format!("inbound queue send failed: {e}")))
+        }
+    }
 }
 
 const MAX_FRAME_SIZE: usize = 10 * 1024 * 1024;
@@ -467,34 +591,26 @@ fn to_channel_read_error(error: io::Error) -> ChannelError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use mx20022_channels::{InboundChannel, OutboundChannel, OutboundMessage};
     use secrecy::SecretString;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
         TcpFraming, TcpInboundChannel, TcpInboundConfig, TcpOutboundChannel, TcpOutboundConfig,
+        TCP_DEFAULT_IDLE_TIMEOUT,
     };
 
-    fn find_available_port() -> Option<u16> {
-        match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(listener) => {
-                let port = listener.local_addr().ok().map(|addr| addr.port());
-                drop(listener);
-                port
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => None,
-            Err(error) => panic!("bind listener: {error}"),
-        }
+    fn find_available_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap_or_else(|error| panic!("bind ephemeral port: {error}"));
+        listener.local_addr().expect("read local addr").port()
     }
 
-    #[tokio::test]
-    async fn tcp_length_prefixed_roundtrip() {
-        let Some(port) = find_available_port() else {
-            eprintln!("skipping tcp roundtrip test: binding not permitted");
-            return;
-        };
-        let inbound = TcpInboundChannel::new(TcpInboundConfig {
+    fn inbound_config(port: u16) -> TcpInboundConfig {
+        TcpInboundConfig {
             name: "tcp-in".to_string(),
             bind: format!("127.0.0.1:{port}"),
             framing: TcpFraming::LengthPrefixed,
@@ -502,19 +618,38 @@ mod tests {
             auth_token: None,
             tls_cert_path: None,
             tls_key_path: None,
-        });
+            idle_timeout: TCP_DEFAULT_IDLE_TIMEOUT,
+        }
+    }
+
+    async fn write_frame<S>(stream: &mut S, payload: &[u8])
+    where
+        S: AsyncWriteExt + Unpin,
+    {
+        let len = u32::try_from(payload.len()).expect("frame fits u32");
+        stream
+            .write_all(&len.to_be_bytes())
+            .await
+            .expect("write len");
+        stream.write_all(payload).await.expect("write payload");
+        stream.flush().await.expect("flush");
+    }
+
+    #[tokio::test]
+    async fn tcp_length_prefixed_roundtrip() {
+        let port = find_available_port();
+        let inbound = TcpInboundChannel::new(inbound_config(port));
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let runner = inbound.clone();
         tokio::spawn(async move {
             let _ = runner.run(tx).await;
         });
 
-        if !mx20022_channels::wait_for_tcp(format!("127.0.0.1:{port}"), Duration::from_secs(2))
-            .await
-        {
-            eprintln!("skipping tcp roundtrip test: listener not ready");
-            return;
-        }
+        assert!(
+            mx20022_channels::wait_for_tcp(format!("127.0.0.1:{port}"), Duration::from_secs(2))
+                .await,
+            "tcp listener must become ready; a silent skip hides startup failures"
+        );
 
         let outbound = TcpOutboundChannel::new(TcpOutboundConfig {
             name: "tcp-out".to_string(),
@@ -522,21 +657,13 @@ mod tests {
             framing: TcpFraming::LengthPrefixed,
             content_type: "application/xml".to_string(),
         });
-        let send_result = outbound
+        outbound
             .send(OutboundMessage {
                 raw: "<Document/>".to_string(),
                 content_type: "application/xml".to_string(),
             })
-            .await;
-        if let Err(error) = send_result {
-            let message = error.to_string();
-            if message.contains("Operation not permitted") || message.contains("Permission denied")
-            {
-                eprintln!("skipping tcp roundtrip test: {message}");
-                return;
-            }
-            panic!("tcp outbound should send: {message}");
-        }
+            .await
+            .expect("tcp outbound should send");
 
         let message = tokio::time::timeout(Duration::from_secs(1), rx.recv())
             .await
@@ -547,15 +674,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_refuses_auth_token_without_tls() {
-        let inbound = TcpInboundChannel::new(TcpInboundConfig {
-            name: "tcp-in".to_string(),
-            bind: "127.0.0.1:0".to_string(),
-            framing: TcpFraming::LengthPrefixed,
-            content_type: "application/xml".to_string(),
-            auth_token: Some(SecretString::new("shared-secret".into())),
-            tls_cert_path: None,
-            tls_key_path: None,
-        });
+        let mut config = inbound_config(0);
+        config.auth_token = Some(SecretString::new("shared-secret".into()));
+        let inbound = TcpInboundChannel::new(config);
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let result = inbound.run(tx).await;
         assert!(
@@ -571,15 +692,9 @@ mod tests {
 
     #[tokio::test]
     async fn run_rejects_half_configured_tls() {
-        let inbound = TcpInboundChannel::new(TcpInboundConfig {
-            name: "tcp-in".to_string(),
-            bind: "127.0.0.1:0".to_string(),
-            framing: TcpFraming::LengthPrefixed,
-            content_type: "application/xml".to_string(),
-            auth_token: None,
-            tls_cert_path: Some("/tmp/only-cert.pem".to_string()),
-            tls_key_path: None,
-        });
+        let mut config = inbound_config(0);
+        config.tls_cert_path = Some("/tmp/only-cert.pem".to_string());
+        let inbound = TcpInboundChannel::new(config);
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let result = inbound.run(tx).await;
         assert!(result.is_err());
@@ -588,5 +703,176 @@ mod tests {
             message.contains("both tls_cert and tls_key"),
             "half-configured TLS must fail: {message}"
         );
+    }
+
+    /// Generate a self-signed cert for 127.0.0.1 and write PEM files.
+    fn tls_fixtures() -> (
+        tempfile::TempDir,
+        String,
+        String,
+        rustls_pki_types::CertificateDer<'static>,
+    ) {
+        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
+            .expect("generate self-signed cert");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        std::fs::write(&cert_path, certified.cert.pem()).expect("write cert");
+        std::fs::write(&key_path, certified.signing_key.serialize_pem()).expect("write key");
+        (
+            dir,
+            cert_path.display().to_string(),
+            key_path.display().to_string(),
+            certified.cert.der().clone(),
+        )
+    }
+
+    async fn tls_client_connect(
+        port: u16,
+        cert_der: rustls_pki_types::CertificateDer<'static>,
+    ) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).expect("trust self-signed cert");
+        let config = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .expect("tcp connect");
+        let server_name =
+            rustls_pki_types::ServerName::try_from("127.0.0.1").expect("ip server name");
+        connector
+            .connect(server_name, stream)
+            .await
+            .expect("tls handshake")
+    }
+
+    #[tokio::test]
+    async fn tcp_tls_roundtrip_accepts_good_token_and_rejects_bad() {
+        let (_dir, cert_path, key_path, cert_der) = tls_fixtures();
+        let port = find_available_port();
+        let mut config = inbound_config(port);
+        config.auth_token = Some(SecretString::new("good-token".into()));
+        config.tls_cert_path = Some(cert_path);
+        config.tls_key_path = Some(key_path);
+        let inbound = TcpInboundChannel::new(config);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let runner = inbound.clone();
+        tokio::spawn(async move {
+            let _ = runner.run(tx).await;
+        });
+        assert!(
+            mx20022_channels::wait_for_tcp(format!("127.0.0.1:{port}"), Duration::from_secs(2))
+                .await,
+            "tls listener must become ready"
+        );
+
+        // Good token: auth frame then a message frame, both length-prefixed.
+        let mut good = tls_client_connect(port, cert_der.clone()).await;
+        write_frame(&mut good, b"good-token").await;
+        write_frame(&mut good, b"<Document/>").await;
+        let message = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("good-token message should arrive")
+            .expect("message must exist");
+        assert_eq!(message.raw, "<Document/>");
+
+        // Bad token: the server must refuse the connection; no message may
+        // arrive and the stream must close.
+        let mut bad = tls_client_connect(port, cert_der).await;
+        write_frame(&mut bad, b"wrong-token").await;
+        let mut buf = [0_u8; 16];
+        let closed = tokio::time::timeout(Duration::from_secs(2), bad.read(&mut buf))
+            .await
+            .expect("bad-token connection must close promptly");
+        match closed {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("bad token must not be served; read {n} bytes"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .is_err(),
+            "bad token must not deliver a message"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_listener_and_connections_exit_promptly_on_shutdown() {
+        let port = find_available_port();
+        let inbound = TcpInboundChannel::new(inbound_config(port));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let runner = inbound.clone();
+        let handle = tokio::spawn(async move { runner.run(tx).await });
+        assert!(
+            mx20022_channels::wait_for_tcp(format!("127.0.0.1:{port}"), Duration::from_secs(2))
+                .await,
+            "listener must become ready"
+        );
+
+        // Hold an idle connection (no frames). Shutdown must not wait for
+        // the engine's 30s drain limit.
+        let mut idle = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .expect("connect idle client");
+        inbound.shutdown().await.expect("shutdown");
+
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("idle listener must exit promptly on shutdown")
+            .expect("join")
+            .expect("run ok");
+
+        // All queue senders must be released so the engine receiver closes.
+        let closed = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("queue must close after shutdown");
+        assert!(closed.is_none(), "queue must be closed, got {closed:?}");
+        let _ = idle.read(&mut [0_u8; 1]).await;
+    }
+
+    #[tokio::test]
+    async fn idle_connection_is_dropped_after_idle_timeout() {
+        let port = find_available_port();
+        let mut config = inbound_config(port);
+        config.idle_timeout = Duration::from_millis(200);
+        let inbound = TcpInboundChannel::new(config);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let runner = inbound.clone();
+        tokio::spawn(async move {
+            let _ = runner.run(tx).await;
+        });
+        assert!(
+            mx20022_channels::wait_for_tcp(format!("127.0.0.1:{port}"), Duration::from_secs(2))
+                .await,
+            "listener must become ready"
+        );
+
+        let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+            .await
+            .expect("connect");
+        write_frame(&mut client, b"<Document/>").await;
+        let message = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("first frame should arrive")
+            .expect("message must exist");
+        assert_eq!(message.raw, "<Document/>");
+
+        // Stay idle past the timeout; the server must close the connection
+        // so the slot cannot be held forever.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut buf = [0_u8; 16];
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("idle connection must be closed by the server");
+        match read {
+            Ok(0) | Err(_) => {}
+            Ok(n) => panic!("idle connection should be closed; read {n} bytes"),
+        }
     }
 }

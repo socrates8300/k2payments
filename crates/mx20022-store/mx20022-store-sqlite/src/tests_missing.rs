@@ -174,6 +174,103 @@ mod tests {
     }
 
     // ===========================================================================
+    // TEST 3b: replay_dead_letter resets the transaction to RECEIVED and
+    // consumes the letter atomically.
+    //
+    // WHY: The old implementation only deleted the letter, losing the raw
+    // message and leaving the row POISON forever. Replay must put the row back
+    // into the startup-recovery set and clear completed_at.
+    // ===========================================================================
+    #[tokio::test]
+    async fn replay_dead_letter_resets_row_to_received_and_consumes_letter() {
+        let store = SqliteStore::new("sqlite::memory:").expect("sqlite store should initialize");
+
+        store
+            .begin_transaction(&record_with_keys(
+                "TX-RP-1",
+                "MSG-RP-1",
+                "E2E-RP-1",
+                "UETR-RP-1",
+            ))
+            .await
+            .expect("seed tx");
+        store
+            .complete_transaction("TX-RP-1", Outcome::Poison)
+            .await
+            .expect("poison tx");
+        store
+            .save_dead_letter(&mx20022_store::DeadLetter {
+                id: "DL-TX-RP-1".to_string(),
+                tx_id: "TX-RP-1".to_string(),
+                reason: "outbound delivery failed".to_string(),
+                failed_at: SystemTime::now(),
+                raw_message: "<Document/>".to_string(),
+            })
+            .await
+            .expect("save dead letter");
+
+        store
+            .replay_dead_letter("DL-TX-RP-1")
+            .await
+            .expect("replay should succeed");
+
+        let record = store
+            .find_by_id("TX-RP-1")
+            .await
+            .expect("lookup")
+            .expect("record must survive replay");
+        assert_eq!(
+            record.state, "RECEIVED",
+            "replay must re-enter recovery set"
+        );
+        assert!(
+            record.completed_at.is_none(),
+            "replay must clear completed_at"
+        );
+        assert_eq!(record.raw_message, "<Document/>");
+
+        let letters = store
+            .list_dead_letters(DeadLetterQuery {
+                pipeline: None,
+                limit: None,
+            })
+            .await
+            .expect("list dead letters");
+        assert!(letters.is_empty(), "replayed letter must be consumed");
+    }
+
+    #[tokio::test]
+    async fn dead_letter_requires_existing_transaction_row() {
+        // The schema enforces FOREIGN KEY(tx_id) REFERENCES transactions, so
+        // an orphan letter can never exist in SQLite and replay can always
+        // find the row it must reset. Pin that guarantee.
+        let store = SqliteStore::new("sqlite::memory:").expect("sqlite store should initialize");
+
+        let result = store
+            .save_dead_letter(&mx20022_store::DeadLetter {
+                id: "DL-ORPHAN".to_string(),
+                tx_id: "TX-MISSING".to_string(),
+                reason: "orphan".to_string(),
+                failed_at: SystemTime::now(),
+                raw_message: "<Document/>".to_string(),
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "dead letter referencing a missing transaction must be rejected"
+        );
+
+        let letters = store
+            .list_dead_letters(DeadLetterQuery {
+                pipeline: None,
+                limit: None,
+            })
+            .await
+            .expect("list dead letters");
+        assert!(letters.is_empty(), "rejected letter must not be stored");
+    }
+
+    // ===========================================================================
     // TEST 4: list_dead_letters pipeline filter and limit are applied correctly.
     //
     // WHY: The query fetches all rows then filters in Rust.  If the pipeline

@@ -125,7 +125,10 @@ async fn execute_batch(pool: &Pool<Sqlite>, sql: &str) -> Result<(), StoreError>
             continue;
         }
 
-        sqlx::query(statement)
+        // Migration statements come from trusted embedded SQL files, but are
+        // split at runtime, so they are not &'static str. AssertSqlSafe marks
+        // them as reviewed dynamic SQL (sqlx 0.9 requires this explicitly).
+        sqlx::query(sqlx::AssertSqlSafe(statement))
             .execute(pool)
             .await
             .map_err(|e| StoreError::new(format!("sql batch statement failed: {e}")))?;
@@ -589,16 +592,49 @@ impl Store for SqliteStore {
 
     async fn replay_dead_letter(&self, id: &str) -> Result<(), StoreError> {
         self.ensure_initialized().await?;
-        let result = sqlx::query("DELETE FROM dead_letters WHERE id = ?1")
-            .bind(id)
-            .execute(&self.pool)
+        // Replay is a single atomic unit: reset the transaction row to
+        // RECEIVED (so startup recovery picks it up) and consume the dead
+        // letter. Deleting the letter alone would lose the raw message.
+        let mut tx = self
+            .pool
+            .begin()
             .await
-            .map_err(|e| StoreError::new(format!("replay_dead_letter failed: {e}")))?;
+            .map_err(|e| StoreError::new(format!("replay_dead_letter begin failed: {e}")))?;
 
-        if result.rows_affected() == 0 {
+        let row = sqlx::query("SELECT tx_id FROM dead_letters WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| StoreError::new(format!("replay_dead_letter lookup failed: {e}")))?;
+        let Some(row) = row else {
             return Err(StoreError::new(format!("dead letter not found: {id}")));
+        };
+        let tx_id: String = row.try_get("tx_id").map_err(|e| {
+            StoreError::new(format!("replay_dead_letter tx_id mapping failed: {e}"))
+        })?;
+
+        let updated = sqlx::query(
+            "UPDATE transactions SET state = 'RECEIVED', completed_at = NULL WHERE tx_id = ?1",
+        )
+        .bind(&tx_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::new(format!("replay_dead_letter reset failed: {e}")))?;
+        if updated.rows_affected() == 0 {
+            return Err(StoreError::new(format!(
+                "dead letter {id} references missing transaction {tx_id}"
+            )));
         }
 
+        sqlx::query("DELETE FROM dead_letters WHERE id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| StoreError::new(format!("replay_dead_letter delete failed: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::new(format!("replay_dead_letter commit failed: {e}")))?;
         Ok(())
     }
 

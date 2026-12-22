@@ -16,6 +16,10 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
+// tonic::Status is inherently large (>=176 bytes) and the generated client/
+// server signatures return it by value; the lint cannot be satisfied without
+// changing tonic's API, so allow it on the generated module only.
+#[allow(clippy::result_large_err)]
 pub mod proto {
     tonic::include_proto!("mx20022.runtime.channel.grpc.v1");
 }
