@@ -16,7 +16,7 @@ use mx20022_channels::{
     ChannelError, ChannelHealth, DeliveryReceipt, InboundChannel, InboundMessage, OutboundChannel,
     OutboundMessage,
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct AmqpInboundConfig {
@@ -31,7 +31,7 @@ pub struct AmqpInboundConfig {
 pub struct AmqpInboundChannel {
     config: AmqpInboundConfig,
     paused: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: watch::Sender<bool>,
     connected: Arc<AtomicBool>,
 }
 
@@ -40,7 +40,7 @@ impl AmqpInboundChannel {
         Self {
             config,
             paused: Arc::new(AtomicBool::new(false)),
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown: watch::Sender::new(false),
             connected: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -56,20 +56,50 @@ impl InboundChannel for AmqpInboundChannel {
         let connection = Connection::connect(&self.config.url, ConnectionProperties::default())
             .await
             .map_err(|e| ChannelError::new(format!("amqp connect failed: {e}")))?;
-        let channel = connection
+        let mut channel = connection
             .create_channel()
             .await
             .map_err(|e| ChannelError::new(format!("amqp create channel failed: {e}")))?;
-        self.connected.store(true, Ordering::Relaxed);
 
-        channel
+        // Existing queues may have different durability policies. Inspect them
+        // without redeclaring or deleting them. Only create a missing queue.
+        let lookup = channel
             .queue_declare(
                 &self.config.queue,
-                QueueDeclareOptions::default(),
+                QueueDeclareOptions {
+                    passive: true,
+                    ..Default::default()
+                },
                 FieldTable::default(),
             )
-            .await
-            .map_err(|e| ChannelError::new(format!("amqp queue declare failed: {e}")))?;
+            .await;
+        match lookup {
+            Ok(_) => {}
+            Err(lapin::Error::ProtocolError(error)) if error.get_id() == 404 => {
+                // RabbitMQ closes the channel after a failed passive declaration.
+                channel = connection
+                    .create_channel()
+                    .await
+                    .map_err(|e| ChannelError::new(format!("amqp create channel failed: {e}")))?;
+                channel
+                    .queue_declare(
+                        &self.config.queue,
+                        QueueDeclareOptions {
+                            durable: true,
+                            ..Default::default()
+                        },
+                        FieldTable::default(),
+                    )
+                    .await
+                    .map_err(|e| ChannelError::new(format!("amqp queue declare failed: {e}")))?;
+            }
+            Err(error) => {
+                return Err(ChannelError::new(format!(
+                    "amqp queue lookup failed: {error}"
+                )))
+            }
+        }
+        self.connected.store(true, Ordering::Relaxed);
 
         let mut consumer = channel
             .basic_consume(
@@ -81,13 +111,20 @@ impl InboundChannel for AmqpInboundChannel {
             .await
             .map_err(|e| ChannelError::new(format!("amqp basic consume failed: {e}")))?;
 
-        while !self.shutdown.load(Ordering::Relaxed) {
+        let mut shutdown = self.shutdown.subscribe();
+        while !*shutdown.borrow_and_update() {
             if self.paused.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
 
-            let Some(delivery) = consumer.next().await else {
+            // Stop waiting for new deliveries, but finish any already received.
+            let next = tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                next = consumer.next() => next,
+            };
+            let Some(delivery) = next else {
                 break;
             };
             let delivery =
@@ -113,13 +150,13 @@ impl InboundChannel for AmqpInboundChannel {
     }
 
     async fn shutdown(&self) -> Result<(), ChannelError> {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.send_replace(true);
         Ok(())
     }
 
     async fn health(&self) -> Result<ChannelHealth, ChannelError> {
         Ok(ChannelHealth {
-            ok: self.connected.load(Ordering::Relaxed) && !self.shutdown.load(Ordering::Relaxed),
+            ok: self.connected.load(Ordering::Relaxed) && !*self.shutdown.borrow(),
             message: Some(if self.paused.load(Ordering::Relaxed) {
                 "paused".to_string()
             } else if self.connected.load(Ordering::Relaxed) {

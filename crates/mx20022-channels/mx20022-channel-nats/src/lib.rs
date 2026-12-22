@@ -11,7 +11,7 @@ use mx20022_channels::{
     ChannelError, ChannelHealth, DeliveryReceipt, InboundChannel, InboundMessage, OutboundChannel,
     OutboundMessage,
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct NatsInboundConfig {
@@ -26,7 +26,7 @@ pub struct NatsInboundConfig {
 pub struct NatsInboundChannel {
     config: NatsInboundConfig,
     paused: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: watch::Sender<bool>,
     connected: Arc<AtomicBool>,
 }
 
@@ -35,7 +35,7 @@ impl NatsInboundChannel {
         Self {
             config,
             paused: Arc::new(AtomicBool::new(false)),
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown: watch::Sender::new(false),
             connected: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -64,13 +64,20 @@ impl InboundChannel for NatsInboundChannel {
                 .map_err(|e| ChannelError::new(format!("nats subscribe failed: {e}")))?,
         };
 
-        while !self.shutdown.load(Ordering::Relaxed) {
+        let mut shutdown = self.shutdown.subscribe();
+        while !*shutdown.borrow_and_update() {
             if self.paused.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
 
-            let Some(message) = subscription.next().await else {
+            // Stop waiting for new deliveries, but finish any already received.
+            let next = tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                next = subscription.next() => next,
+            };
+            let Some(message) = next else {
                 break;
             };
 
@@ -89,13 +96,13 @@ impl InboundChannel for NatsInboundChannel {
     }
 
     async fn shutdown(&self) -> Result<(), ChannelError> {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.send_replace(true);
         Ok(())
     }
 
     async fn health(&self) -> Result<ChannelHealth, ChannelError> {
         Ok(ChannelHealth {
-            ok: self.connected.load(Ordering::Relaxed) && !self.shutdown.load(Ordering::Relaxed),
+            ok: self.connected.load(Ordering::Relaxed) && !*self.shutdown.borrow(),
             message: Some(if self.paused.load(Ordering::Relaxed) {
                 "paused".to_string()
             } else if self.connected.load(Ordering::Relaxed) {

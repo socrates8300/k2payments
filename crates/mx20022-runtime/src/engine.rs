@@ -18,13 +18,15 @@ use mx20022_channel_kafka::{KafkaInboundChannel, KafkaInboundConfig};
 #[cfg(feature = "channel-nats")]
 use mx20022_channel_nats::{NatsInboundChannel, NatsInboundConfig};
 #[cfg(feature = "channel-tcp")]
-use mx20022_channel_tcp::{TcpFraming, TcpInboundChannel, TcpInboundConfig};
+use mx20022_channel_tcp::{
+    TcpFraming, TcpInboundChannel, TcpInboundConfig, TCP_DEFAULT_IDLE_TIMEOUT,
+};
 #[cfg(any(feature = "channel-http", feature = "channel-grpc"))]
 use mx20022_channels::auth::{InboundAuthConfig, InboundAuthMode};
 use mx20022_channels::{InboundChannel, InboundMessage};
 use mx20022_config::{ChannelSection, RuntimeConfig};
 use secrecy::{ExposeSecret, SecretString};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::app::RuntimeApp;
@@ -37,23 +39,44 @@ pub async fn run_pipelines(
     config: RuntimeConfig,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), EngineError> {
-    let mut tasks = JoinSet::new();
-    let mut channels: Vec<Arc<dyn InboundChannel>> = Vec::new();
-    let mut started = 0usize;
-    let tx_id_prefix = build_tx_id_prefix(&config.runtime.instance_id);
+    run_with_drain_timeout(app, config, shutdown, Duration::from_secs(30)).await
+}
 
+async fn run_with_drain_timeout(
+    app: Arc<RuntimeApp>,
+    config: RuntimeConfig,
+    shutdown: impl std::future::Future<Output = ()>,
+    deadline: Duration,
+) -> Result<(), EngineError> {
+    let result = serve_pipelines(&app, &config, shutdown, deadline).await;
+    // Every exit, including setup errors, comes through this one cleanup path.
+    app.shutdown_outbound_channels().await;
+    let flushed = app.store_handle().shutdown().await.map_err(|error| {
+        tracing::error!(%error, "store shutdown failed");
+        EngineError::StoreShutdown(error.to_string())
+    });
+    result.and(flushed)
+}
+
+async fn serve_pipelines(
+    app: &Arc<RuntimeApp>,
+    config: &RuntimeConfig,
+    shutdown: impl std::future::Future<Output = ()>,
+    deadline: Duration,
+) -> Result<(), EngineError> {
+    // Validate every listener before starting any task.
+    let mut channels = Vec::new();
     for pipeline in &config.pipelines {
         let Some(channel_cfg) = config.channels.get(&pipeline.channel_in) else {
             continue;
         };
-
         let channel_name = pipeline.channel_in.clone();
-        let pipeline_name = pipeline.name.clone();
-        let message_type_default = pipeline
-            .message_types
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string());
+        if pipeline.max_concurrent == Some(0) {
+            return Err(EngineError::Concurrency(format!(
+                "pipeline {} requires max_concurrent > 0",
+                pipeline.name
+            )));
+        }
 
         let inbound: Arc<dyn InboundChannel> =
             match (channel_cfg.channel_type.as_str(), channel_cfg.mode.as_str()) {
@@ -100,6 +123,9 @@ pub async fn run_pipelines(
                         .map(|value| SecretString::new(value.into_boxed_str())),
                     tls_cert_path: extract_optional(channel_cfg, "tls_cert"),
                     tls_key_path: extract_optional(channel_cfg, "tls_key"),
+                    idle_timeout: extract_u64(channel_cfg, "idle_timeout_ms")
+                        .map(Duration::from_millis)
+                        .unwrap_or(TCP_DEFAULT_IDLE_TIMEOUT),
                 })),
                 #[cfg(feature = "channel-nats")]
                 ("nats", "subscriber") => Arc::new(NatsInboundChannel::new(NatsInboundConfig {
@@ -153,89 +179,87 @@ pub async fn run_pipelines(
                 }
             };
 
-        channels.push(Arc::clone(&inbound));
+        channels.push((pipeline, inbound));
+    }
+    if channels.is_empty() {
+        return Err(EngineError::NoSupportedPipelines);
+    }
 
+    let mut tasks = JoinSet::new();
+    let (force_stop, _) = watch::channel(());
+    let tx_id_prefix = build_tx_id_prefix(&config.runtime.instance_id);
+    for (pipeline, inbound) in &channels {
         let (tx, mut rx) = mpsc::channel::<InboundMessage>(INBOUND_CHANNEL_BUFFER);
-        let inbound_channel = Arc::clone(&inbound);
+        let inbound_channel = Arc::clone(inbound);
+        let pipeline_name = pipeline.name.clone();
+        let channel_name = pipeline.channel_in.clone();
+        let mut stop = force_stop.subscribe();
         tasks.spawn(async move {
-            inbound_channel
-                .run(tx)
-                .await
-                .map_err(|e| EngineError::ChannelRun {
-                    pipeline: pipeline_name,
-                    channel: channel_name,
-                    message: e.to_string(),
-                })
+            tokio::select! {
+                biased;
+                _ = stop.changed() => Ok(()),
+                result = inbound_channel.run(tx) => result.map_err(|error| EngineError::ChannelRun {
+                    pipeline: pipeline_name, channel: channel_name, message: error.to_string(),
+                }),
+            }
         });
 
-        let app_for_pipeline = Arc::clone(&app);
+        let app_for_pipeline = Arc::clone(app);
         let pipeline_name = pipeline.name.clone();
         let source_channel = pipeline.channel_in.clone();
-        let default_message_type = message_type_default;
+        let default_message_type = pipeline
+            .message_types
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "unknown".to_owned());
         let max_concurrent = pipeline.max_concurrent.unwrap_or(1000);
         let tx_id_prefix = tx_id_prefix.clone();
+        let mut stop = force_stop.subscribe();
         tasks.spawn(async move {
-            let semaphore = Arc::new(Semaphore::new(max_concurrent));
-            // Per-message tasks live in this inner JoinSet instead of being
-            // detached via tokio::spawn. That way, when the outer receiver
-            // loop exits (inbound channel closed on shutdown), we drain the
-            // in-flight transactions here before returning. Because this task
-            // is itself in the outer `tasks` JoinSet, the engine's shutdown
-            // drain now actually waits for in-flight transactions to complete
-            // (or time out) rather than orphaning them mid-flight.
-            let mut message_tasks: JoinSet<()> = JoinSet::new();
-
-            while let Some(msg) = rx.recv().await {
-                let permit = semaphore
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| EngineError::Concurrency(e.to_string()))?;
-
-                let app = Arc::clone(&app_for_pipeline);
-                let pipeline = pipeline_name.clone();
-                let source_channel = source_channel.clone();
-                let message_type = infer_message_type(&msg, &default_message_type);
-                let raw = msg.raw;
-                let tx_id_prefix = tx_id_prefix.clone();
-
-                message_tasks.spawn(async move {
-                    let _permit = permit;
-                    let tx_id = next_tx_id(&tx_id_prefix);
-
-                    if let Err(error) = app
-                        .process(&pipeline, tx_id.clone(), source_channel, message_type, raw)
-                        .await
-                    {
-                        tracing::error!(
-                            tx_id = %tx_id,
-                            pipeline = %pipeline,
-                            error = %error,
-                            "pipeline processing failed"
-                        );
+            let mut message_tasks = JoinSet::new();
+            let mut receiving = true;
+            while receiving || !message_tasks.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => {
+                        rx.close();
+                        message_tasks.shutdown().await;
+                        break;
                     }
-                });
-            }
+                    Some(result) = message_tasks.join_next() => log_message_task_result(result),
+                    msg = rx.recv(), if receiving && message_tasks.len() < max_concurrent => {
+                        let Some(msg) = msg else {
+                            receiving = false;
+                            continue;
+                        };
+                        let app = Arc::clone(&app_for_pipeline);
+                        let pipeline = pipeline_name.clone();
+                        let source_channel = source_channel.clone();
+                        let message_type = infer_message_type(&msg, &default_message_type);
+                        let raw = msg.raw;
+                        let tx_id_prefix = tx_id_prefix.clone();
 
-            // Inbound channel closed (shutdown). Drain in-flight transactions.
-            // A panic in a message task surfaces as a JoinError here; we log
-            // and continue draining the rest rather than aborting the whole
-            // pipeline, so one bad message doesn't prevent the others from
-            // completing during shutdown.
-            while let Some(res) = message_tasks.join_next().await {
-                if let Err(error) = res {
-                    if error.is_panic() {
-                        tracing::error!(error = %error, "message task panicked during drain");
-                    } else {
-                        tracing::warn!(error = %error, "message task cancelled during drain");
+                        message_tasks.spawn(async move {
+                            let tx_id = next_tx_id(&tx_id_prefix);
+
+                            if let Err(error) = app
+                                .process(&pipeline, tx_id.clone(), source_channel, message_type, raw)
+                                .await
+                            {
+                                tracing::error!(
+                                    tx_id = %tx_id,
+                                    pipeline = %pipeline,
+                                    error = %error,
+                                    "pipeline processing failed"
+                                );
+                            }
+                        });
                     }
                 }
             }
-
             Ok(())
         });
 
-        started += 1;
         tracing::info!(
             pipeline = %pipeline.name,
             channel = %pipeline.channel_in,
@@ -244,99 +268,49 @@ pub async fn run_pipelines(
         );
     }
 
-    if started == 0 {
-        return Err(EngineError::NoSupportedPipelines);
-    }
-
-    const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
-
-    // Spawn a task that waits for the shutdown signal and propagates it to all channels.
-    let shutdown_channels = channels.clone();
-    let shutdown_app = Arc::clone(&app);
-    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(async move {
-        shutdown.await;
-        tracing::info!("shutdown signal received, draining channels");
-        for channel in &shutdown_channels {
-            if let Err(e) = channel.shutdown().await {
-                tracing::warn!(channel = %channel.name(), error = %e, "shutdown error");
-            }
-        }
-        // After inbound channels stop accepting new work, flush outbound
-        // channels (Kafka producer buffers, AMQP publisher confirms, etc.).
-        // In-flight transactions still complete via the JoinSet drain below.
-        shutdown_app.shutdown_outbound_channels().await;
-        let _ = drain_tx.send(());
-    });
-
-    // Capture a store handle for the post-drain flush below.
-    let drain_store = app.store_handle();
-
-    // Wait for either all tasks to complete or the shutdown signal.
-    enum WaitResult {
-        AllCompleted,
-        TaskError(EngineError),
-        ShutdownTriggered,
-    }
-
-    let wait_result = tokio::select! {
-        result = async {
-            while let Some(task) = tasks.join_next().await {
-                match task {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => return WaitResult::TaskError(error),
-                    Err(error) => return WaitResult::TaskError(EngineError::TaskJoin(error.to_string())),
-                }
-            }
-            WaitResult::AllCompleted
-        } => { result }
-        _ = drain_rx => { WaitResult::ShutdownTriggered }
+    let mut failure = tokio::select! {
+        _ = shutdown => None,
+        result = join_tasks(&mut tasks) => result.err(),
     };
-
-    match wait_result {
-        WaitResult::AllCompleted => Ok(()),
-        WaitResult::TaskError(error) => {
-            tracing::error!(error = %error, "pipeline task failed, shutting down");
-            for channel in &channels {
-                let _ = channel.shutdown().await;
+    let drain = async {
+        for (_, channel) in &channels {
+            if let Err(error) = channel.shutdown().await {
+                tracing::error!(channel = channel.name(), %error, "inbound shutdown failed");
+                failure
+                    .get_or_insert_with(|| EngineError::ChannelShutdown(channel.name().to_owned()));
             }
-            let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
-                while let Some(task) = tasks.join_next().await {
-                    let _ = task;
-                }
-            })
-            .await;
-            Err(error)
         }
-        WaitResult::ShutdownTriggered => {
-            tracing::info!("draining in-flight tasks");
-            let drain_result = tokio::time::timeout(DRAIN_TIMEOUT, async {
-                while let Some(task) = tasks.join_next().await {
-                    match task {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => return Err(error),
-                        Err(error) => return Err(EngineError::TaskJoin(error.to_string())),
-                    }
-                }
-                Ok(())
-            })
-            .await;
+        // Keep draining siblings after a failed channel or panicked task.
+        while let Err(error) = join_tasks(&mut tasks).await {
+            tracing::error!(%error, "pipeline task failed during drain");
+            failure.get_or_insert(error);
+        }
+    };
+    if tokio::time::timeout(deadline, drain).await.is_err() {
+        // Let each receiver cancel AND join its message tasks before flushing.
+        force_stop.send_replace(());
+        while tasks.join_next().await.is_some() {}
+        return Err(EngineError::DrainTimeout(deadline));
+    }
+    failure.map_or(Ok(()), Err)
+}
 
-            // Flush the store after in-flight tasks finish. Best-effort:
-            // a flush failure is logged but does not block exit.
-            if let Err(error) = drain_store.shutdown().await {
-                tracing::warn!(error = %error, "store shutdown error");
-            }
-            match drain_result {
-                Ok(result) => {
-                    tracing::info!("channels drained successfully");
-                    result
-                }
-                Err(_) => {
-                    tracing::warn!("drain timeout exceeded, forcing shutdown");
-                    Ok(())
-                }
-            }
+async fn join_tasks(tasks: &mut JoinSet<Result<(), EngineError>>) -> Result<(), EngineError> {
+    while let Some(task) = tasks.join_next().await {
+        task.map_err(|error| EngineError::TaskJoin(error.to_string()))??;
+    }
+    Ok(())
+}
+
+/// Log a finished message task. A panic surfaces as a JoinError; we log and
+/// continue rather than aborting the whole pipeline, so one bad message
+/// doesn't prevent the others from completing.
+fn log_message_task_result(result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        if error.is_panic() {
+            tracing::error!(error = %error, "message task panicked");
+        } else {
+            tracing::warn!(error = %error, "message task cancelled");
         }
     }
 }
@@ -601,6 +575,12 @@ pub enum EngineError {
     },
     #[error("concurrency error: {0}")]
     Concurrency(String),
+    #[error("pipeline drain incomplete after {0:?}; unfinished tasks cancelled")]
+    DrainTimeout(Duration),
+    #[error("inbound channel shutdown failed: {0}")]
+    ChannelShutdown(String),
+    #[error("store shutdown failed: {0}")]
+    StoreShutdown(String),
     #[error("task join error: {0}")]
     TaskJoin(String),
 }
@@ -887,8 +867,12 @@ participants = [{{ name = "message-logger" }}]
         app.shutdown_outbound_channels().await;
     }
 
-    /// JoinSet so shutdown can drain in-flight process() tasks.
-    #[cfg(feature = "channel-http")]
+    /// Shutdown must drain in-flight transactions before closing outbound
+    /// channels: a slow participant plus a file outbound proves both the
+    /// JoinSet drain and the outbound-after-drain ordering. If message tasks
+    /// were detached again, or outbound were shut down before the drain, the
+    /// immediate post-return assertions below would fail.
+    #[cfg(all(feature = "channel-http", feature = "channel-file"))]
     #[tokio::test]
     async fn run_pipelines_drains_and_returns_ok_after_message_then_shutdown() {
         use std::sync::Arc;
@@ -898,8 +882,43 @@ participants = [{{ name = "message-logger" }}]
         use crate::app::RuntimeApp;
         use tokio::sync::oneshot;
 
+        let out_dir = tempfile::tempdir().expect("outbound tempdir");
         let port = pick_free_port();
-        let config = runnable_config(port);
+        let config = RuntimeConfig::parse(&format!(
+            r#"
+[runtime]
+name = "engine-test"
+instance_id = "engine-test-drain"
+
+[store]
+backend = "sqlite"
+url = "sqlite::memory:"
+
+[channels.http-in]
+type = "http"
+mode = "server"
+bind = "127.0.0.1:{port}"
+auth_mode = "disabled"
+allow_plaintext = true
+
+[channels.file-out]
+type = "file"
+mode = "write"
+directory = "{dir}"
+
+[[pipeline]]
+name = "demo"
+channel_in = "http-in"
+channel_out = "file-out"
+message_types = ["pacs.008"]
+participants = [
+  {{ name = "slow", config = {{ sleep_ms = 500 }} }},
+  {{ name = "acknowledgement-builder", config = {{}} }},
+]
+"#,
+            dir = out_dir.path().display()
+        ))
+        .expect("config should parse");
         let app = Arc::new(
             RuntimeApp::from_config(&config)
                 .await
@@ -908,14 +927,9 @@ participants = [{{ name = "message-logger" }}]
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let engine_handle = tokio::spawn(run_pipelines(Arc::clone(&app), config, async move {
-            // The engine polls this; resolving it triggers drain.
             let _ = shutdown_rx.await;
         }));
 
-        // Wait for the inbound HTTP server to accept connections, then POST
-        // a pacs.008 payload. The message-logger participant completes the
-        // transaction (no outbound channel in runnable_config, so process()
-        // returns Ok after the participant runs).
         assert!(
             mx20022_channels::wait_for_tcp(format!("127.0.0.1:{port}"), Duration::from_secs(2))
                 .await,
@@ -924,7 +938,8 @@ participants = [{{ name = "message-logger" }}]
 
         // POST a minimal pacs.008 payload via a raw HTTP/1.1 request over a
         // TCP socket (avoids adding reqwest as a dev-dependency just for this
-        // test). The inbound accepts the body and enqueues it.
+        // test). The inbound accepts the body and enqueues it; the slow
+        // participant keeps the transaction in flight for ~500ms.
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let body = "<?xml version=\"1.0\"?>\
             <Document xmlns=\"urn:iso:std:iso:20022:tech:xsd:pacs.008.001.13\">\
@@ -954,42 +969,111 @@ participants = [{{ name = "message-logger" }}]
             response_str.split("\r\n").next().unwrap_or("?")
         );
 
+        // Shut down while the transaction is still in flight.
         let _ = shutdown_tx.send(());
 
-        let result = tokio::time::timeout(Duration::from_secs(10), engine_handle)
+        tokio::time::timeout(Duration::from_secs(10), engine_handle)
             .await
-            .expect("engine should drain and exit within 10s");
-        assert!(
-            result.is_ok(),
-            "run_pipelines should return Ok after drain: {:?}",
-            result.err()
+            .expect("engine should drain and exit within 10s")
+            .expect("engine task should not panic")
+            .expect("run_pipelines should return Ok after drain");
+
+        // Check the terminal state as soon as the engine returns — no polling
+        // loop that could mask an orphaned in-flight task.
+        let store = app.store_handle();
+        let page = store
+            .query(mx20022_store::StoreQuery {
+                pipeline: Some("demo".to_string()),
+                message_type: None,
+                state: None,
+                since: None,
+                until: None,
+                limit: Some(8),
+            })
+            .await
+            .expect("store query");
+        let record = page
+            .records
+            .first()
+            .expect("drained transaction must be persisted when the engine returns");
+        assert_eq!(
+            record.state, "COMMITTED",
+            "in-flight transaction must commit during drain, not be orphaned or poisoned"
         );
 
+        // The outbound file must have been delivered: proves outbound
+        // channels stayed open until after the drain.
+        let delivered: Vec<_> = std::fs::read_dir(out_dir.path())
+            .expect("read outbound dir")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("xml"))
+            .collect();
+        assert_eq!(
+            delivered.len(),
+            1,
+            "drained transaction must deliver exactly one outbound file"
+        );
+        let contents = std::fs::read_to_string(delivered[0].path()).expect("read delivered file");
+        assert!(
+            contents.contains("head.001"),
+            "delivered file should carry the acknowledgement, got: {contents}"
+        );
+    }
+
+    #[cfg(feature = "channel-http")]
+    #[tokio::test]
+    async fn shutdown_reports_a_timeout_when_an_accepted_message_cannot_finish() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let port = pick_free_port();
+        let mut config = runnable_config(port);
+        let slow = &mut config.pipelines[0].participants[0];
+        slow.name = "slow".to_owned();
+        slow.config.insert("sleep_ms".into(), 60_000i64.into());
+        let app = Arc::new(crate::app::RuntimeApp::from_config(&config).await.unwrap());
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        let runner = tokio::spawn(super::run_with_drain_timeout(
+            Arc::clone(&app),
+            config,
+            async move { receiver.await.unwrap() },
+            Duration::from_millis(50),
+        ));
+        let addr = format!("127.0.0.1:{port}");
+        assert!(mx20022_channels::wait_for_tcp(&addr, Duration::from_secs(2)).await);
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/xml\r\nContent-Length: 11\r\nConnection: close\r\n\r\n<Document/>").await.unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 202"), "{reply}");
         let store = app.store_handle();
-        let state = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let page = store
-                    .query(mx20022_store::StoreQuery {
-                        pipeline: Some("demo".to_string()),
-                        message_type: None,
-                        state: None,
-                        since: None,
-                        until: None,
-                        limit: Some(8),
-                    })
-                    .await
-                    .expect("store query");
-                if let Some(record) = page.records.first() {
-                    return record.state.clone();
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while store
+                .count_transactions_by_states(&["RECEIVED"])
+                .await
+                .unwrap()
+                == 0
+            {
+                tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("drained transaction must be persisted");
+        .expect("accepted transaction must be in flight");
+        sender.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), runner)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
-            state == "COMMITTED" || state == "POISON",
-            "drain must leave the transaction terminal, got {state}"
+            matches!(result, Err(EngineError::DrainTimeout(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            store
+                .count_transactions_by_states(&["RECEIVED"])
+                .await
+                .unwrap(),
+            1
         );
     }
 }

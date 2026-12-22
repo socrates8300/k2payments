@@ -117,6 +117,13 @@ pub trait Store: Send + Sync {
     /// Mark a transaction as terminal.
     async fn complete_transaction(&self, tx_id: &str, outcome: Outcome) -> Result<(), StoreError>;
 
+    /// Atomically mark an in-flight transaction POISON and preserve its stored
+    /// payload as DL-{tx_id}. A failed write must leave both objects unchanged.
+    async fn poison_transaction(&self, tx_id: &str, reason: &str) -> Result<(), StoreError> {
+        let _ = (tx_id, reason);
+        Err(StoreError::new("store does not support atomic poisoning"))
+    }
+
     /// Persist one context audit entry.
     async fn append_context_entry(
         &self,
@@ -172,6 +179,10 @@ pub trait Store: Send + Sync {
             .await?
             .len())
     }
+    /// Consume a dead letter for replay: atomically reset its transaction
+    /// row to RECEIVED (clearing completed_at) and delete the letter, so
+    /// startup recovery replays the raw message. Errors if the letter or
+    /// its matching POISON transaction is missing. Only one caller can succeed.
     async fn replay_dead_letter(&self, id: &str) -> Result<(), StoreError>;
 
     async fn count_transactions_by_states(&self, states: &[&str]) -> Result<usize, StoreError> {

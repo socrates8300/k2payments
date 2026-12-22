@@ -292,7 +292,9 @@ impl OutboundChannel for HttpOutboundChannel {
             .body(msg.raw)
             .send()
             .await
-            .map_err(|e| ChannelError::new(format!("failed outbound HTTP request: {e}")))?;
+            .map_err(|e| {
+                ChannelError::new(format!("failed outbound HTTP request: {}", e.without_url()))
+            })?;
 
         if !response.status().is_success() {
             return Err(ChannelError::new(format!(
@@ -313,7 +315,7 @@ impl OutboundChannel for HttpOutboundChannel {
     async fn health(&self) -> Result<ChannelHealth, ChannelError> {
         Ok(ChannelHealth {
             ok: true,
-            message: Some(format!("endpoint={}", self.config.endpoint)),
+            message: Some("ok".to_owned()),
         })
     }
 }

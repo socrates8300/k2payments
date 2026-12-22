@@ -45,7 +45,8 @@ Unless required by applicable law or agreed to in writing, Contributions are pro
 
 ## 7. Acceptance and signature flow
 
-This repository uses an automated CLA workflow. Commenting with the required signing phrase on your first pull request records your acceptance for future pull requests.
+Comment with the [required signing phrase](../../CONTRIBUTING.md#cla-requirement) on your first pull request.
+A maintainer verifies the comment and records your acceptance for future pull requests.
 
 ## 8. Reference template
 

@@ -48,8 +48,8 @@ use mx20022_participants::sepa_rule_validator::SepaRuleValidator;
 use mx20022_participants::status_response_builder::StatusResponseBuilder;
 use mx20022_runtime_core::context::{Context, ContextMeta};
 use mx20022_runtime_core::participant::Participant;
-use mx20022_runtime_core::transaction_manager::{TransactionManager, TransactionReport};
-use mx20022_store::{DeadLetter, Store, StoreQuery};
+use mx20022_runtime_core::transaction_manager::{Outcome, TransactionManager, TransactionReport};
+use mx20022_store::{Store, StoreQuery};
 #[cfg(feature = "store-postgres")]
 use mx20022_store_postgres::PostgresStore;
 #[cfg(feature = "store-rocksdb")]
@@ -100,6 +100,7 @@ pub struct RecoveryReport {
     pub dead_lettered: usize,
 }
 
+#[derive(Clone)]
 struct PipelineRuntime {
     message_types: Vec<String>,
     participant_names: Vec<String>,
@@ -107,19 +108,6 @@ struct PipelineRuntime {
     channel_out: Option<String>,
     outbound: Option<Arc<dyn OutboundChannel>>,
     timeout_ms: Option<u64>,
-}
-
-impl Clone for PipelineRuntime {
-    fn clone(&self) -> Self {
-        Self {
-            message_types: self.message_types.clone(),
-            participant_names: self.participant_names.clone(),
-            manager: Arc::clone(&self.manager),
-            channel_out: self.channel_out.clone(),
-            outbound: self.outbound.as_ref().map(Arc::clone),
-            timeout_ms: self.timeout_ms,
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -280,33 +268,46 @@ impl RuntimeApp {
         message_type: impl Into<String>,
         raw_message: impl Into<String>,
     ) -> Result<TransactionReport, RuntimeBuildError> {
+        let request = TransactionRequest::new(
+            tx_id.into(),
+            pipeline.to_owned(),
+            source_channel.into(),
+            message_type.into(),
+            raw_message.into(),
+            HashMap::new(),
+            SystemTime::now(),
+        );
+        self.process_request(&request, false).await
+    }
+
+    async fn process_request(
+        &self,
+        request: &TransactionRequest,
+        recovering: bool,
+    ) -> Result<TransactionReport, RuntimeBuildError> {
         let started = SystemTime::now();
+        request.validate()?;
+        let tx = &request.record;
+        let pipeline = tx.pipeline.as_str();
         let runtime = self
             .pipelines
             .read()
             .await
             .get(pipeline)
             .cloned()
-            .ok_or_else(|| RuntimeBuildError::UnknownPipeline(pipeline.to_string()))?;
+            .ok_or_else(|| RuntimeBuildError::UnknownPipeline(tx.pipeline.clone()))?;
 
-        let now = SystemTime::now();
-        let request = TransactionRequest::new(
-            tx_id.into(),
-            pipeline.to_string(),
-            source_channel.into(),
-            message_type.into(),
-            raw_message.into(),
-            HashMap::new(),
-            now,
-        );
-        request.validate()?;
-        let tx = &request.record;
-
-        if !self.accepts_message_type(pipeline, &tx.message_type).await {
+        if !runtime.message_types.is_empty() && !runtime.message_types.contains(&tx.message_type) {
             return Err(RuntimeBuildError::MessageTypeNotAccepted {
-                pipeline: pipeline.to_string(),
+                pipeline: tx.pipeline.clone(),
                 message_type: tx.message_type.clone(),
             });
+        }
+
+        // Recovery already owns a stored record. Re-inserting it can lose the
+        // original receipt time, lookup keys and audit history.
+        if !recovering {
+            self.store.begin_transaction(tx).await?;
         }
 
         let _active_guard = ActiveTransactionGuard::new(pipeline.to_string());
@@ -318,11 +319,6 @@ impl RuntimeApp {
             message_type: tx.message_type.clone(),
             raw_message: tx.raw_message.clone(),
         });
-
-        self.store
-            .begin_transaction(tx)
-            .await
-            .map_err(RuntimeBuildError::Store)?;
 
         let mut report = match runtime.timeout_ms.filter(|timeout_ms| *timeout_ms > 0) {
             Some(timeout_ms) => {
@@ -340,9 +336,11 @@ impl RuntimeApp {
                             .await
                             .map_err(RuntimeBuildError::Store)?;
                         self.store
-                            .complete_transaction(&tx.tx_id, mx20022_store::Outcome::Poison)
-                            .await
-                            .map_err(RuntimeBuildError::Store)?;
+                            .poison_transaction(
+                                &tx.tx_id,
+                                &format!("pipeline timeout after {timeout_ms}ms"),
+                            )
+                            .await?;
                         let duration_seconds = started
                             .elapsed()
                             .unwrap_or_else(|_| Duration::from_secs(0))
@@ -371,23 +369,25 @@ impl RuntimeApp {
                 .map_err(RuntimeBuildError::Processing)?,
         };
 
-        let mut outbound_error = None::<String>;
-        if report.outcome == mx20022_runtime_core::transaction_manager::Outcome::Committed {
+        let mut outbound_failed = false;
+        if report.outcome == Outcome::Committed {
             if let Some(outbound) = runtime.outbound.as_ref() {
                 if let Some(payload) = ctx.get_or_none::<String>("response.xml") {
                     let content_type = ctx
                         .get_or_none::<String>("response.content_type")
                         .cloned()
                         .unwrap_or_else(|| "application/xml".to_string());
-                    if let Err(error) = outbound
+                    if outbound
                         .send(OutboundMessage {
                             raw: payload.clone(),
                             content_type,
                         })
                         .await
+                        .is_err()
                     {
-                        outbound_error = Some(error.to_string());
-                        report.outcome = mx20022_runtime_core::transaction_manager::Outcome::Poison;
+                        // Transport errors may contain credentials or payment data.
+                        outbound_failed = true;
+                        report.outcome = Outcome::Poison;
                     }
                 } else {
                     tracing::warn!(
@@ -406,12 +406,20 @@ impl RuntimeApp {
             .await
             .map_err(RuntimeBuildError::Store)?;
 
-        self.store
-            .complete_transaction(&tx.tx_id, TransactionUseCase::map_outcome(report.outcome))
-            .await
-            .map_err(RuntimeBuildError::Store)?;
+        if report.outcome == Outcome::Poison {
+            let reason = if outbound_failed {
+                "outbound delivery failed"
+            } else {
+                "pipeline outcome poison"
+            };
+            self.store.poison_transaction(&tx.tx_id, reason).await?;
+        } else {
+            self.store
+                .complete_transaction(&tx.tx_id, TransactionUseCase::map_outcome(report.outcome))
+                .await?;
+        }
 
-        if report.outcome == mx20022_runtime_core::transaction_manager::Outcome::Committed {
+        if report.outcome == Outcome::Committed {
             if let Some(key) = ctx.get_or_none::<CorrelationLookupKey>("correlation.lookup_key") {
                 self.correlation
                     .match_response(key.clone(), tx.tx_id.clone())
@@ -437,13 +445,13 @@ impl RuntimeApp {
             pipeline,
             &tx.message_type,
             match report.outcome {
-                mx20022_runtime_core::transaction_manager::Outcome::Committed => "committed",
-                mx20022_runtime_core::transaction_manager::Outcome::Aborted => "aborted",
-                mx20022_runtime_core::transaction_manager::Outcome::Poison => "poison",
+                Outcome::Committed => "committed",
+                Outcome::Aborted => "aborted",
+                Outcome::Poison => "poison",
             },
         );
-        if let Some(error) = outbound_error {
-            return Err(RuntimeBuildError::Outbound(error));
+        if outbound_failed {
+            return Err(RuntimeBuildError::Outbound(format!("pipeline {pipeline}")));
         }
         Ok(report)
     }
@@ -453,15 +461,8 @@ impl RuntimeApp {
         limit: usize,
     ) -> Result<RecoveryReport, RuntimeBuildError> {
         let mut report = RecoveryReport::default();
-        let states = [
-            "RECEIVED",
-            "PREPARING",
-            "PREPARED",
-            "COMMITTING",
-            "ABORTING",
-        ];
 
-        for state in states {
+        for state in RECOVERY_STATES {
             let remaining = limit.saturating_sub(report.attempted);
             if remaining == 0 {
                 break;
@@ -482,29 +483,24 @@ impl RuntimeApp {
 
             for record in result.records {
                 report.attempted += 1;
-                let tx_id = record.tx_id.clone();
-                let pipeline = record.pipeline.clone();
-                let state = record.state.clone();
-                // Clone raw_message up front; process() takes it by value and
-                // we need it again to save a dead letter if recovery fails.
-                let raw_message = record.raw_message.clone();
-                let recovery = self
-                    .process(
-                        &pipeline,
-                        tx_id.clone(),
-                        record.source_channel,
-                        record.message_type,
-                        record.raw_message,
-                    )
-                    .await;
-
-                match recovery {
+                let request = TransactionRequest { record };
+                match self.process_request(&request, true).await {
+                    Ok(result) if result.outcome == Outcome::Poison => {
+                        report.failed += 1;
+                        report.dead_lettered += 1;
+                    }
                     Ok(_) => report.recovered += 1,
+                    Err(RuntimeBuildError::Store(error)) => return Err(error.into()),
                     Err(error) => {
                         report.failed += 1;
-                        if self
-                            .maybe_quarantine_failed_recovery(&tx_id, &state, &raw_message, &error)
-                            .await
+                        let tx_id = &request.record.tx_id;
+                        tracing::error!(%tx_id, %error, "startup recovery failed");
+                        // These errors are returned only after atomic poisoning succeeds.
+                        if matches!(
+                            error,
+                            RuntimeBuildError::Outbound(_)
+                                | RuntimeBuildError::PipelineTimeout { .. }
+                        ) || self.maybe_quarantine_failed_recovery(tx_id, &error).await?
                         {
                             report.dead_lettered += 1;
                         }
@@ -519,71 +515,18 @@ impl RuntimeApp {
     async fn maybe_quarantine_failed_recovery(
         &self,
         tx_id: &str,
-        prior_state: &str,
-        raw_message: &str,
         error: &RuntimeBuildError,
-    ) -> bool {
-        let current_state = match self.store.find_by_id(tx_id).await {
-            Ok(Some(record)) => record.state,
-            Ok(None) => prior_state.to_string(),
-            Err(store_err) => {
-                tracing::error!(
-                    tx_id = %tx_id,
-                    error = %store_err,
-                    "recovery failed and the row could not be re-read; leaving for retry"
-                );
-                return false;
-            }
+    ) -> Result<bool, RuntimeBuildError> {
+        let Some(current) = self.store.find_by_id(tx_id).await? else {
+            return Ok(false);
         };
-
-        if !recovery_should_quarantine(&current_state, error) {
-            tracing::error!(
-                tx_id = %tx_id,
-                state = %current_state,
-                error = %error,
-                "recovery replay failed; leaving transaction in place"
-            );
-            return false;
+        if !recovery_should_quarantine(&current.state, error) {
+            return Ok(false);
         }
-
-        tracing::error!(
-            tx_id = %tx_id,
-            state = %current_state,
-            error = %error,
-            "startup recovery replay failed permanently; dead-lettering transaction"
-        );
-
-        if let Err(dl_error) = self
-            .store
-            .save_dead_letter(&DeadLetter {
-                id: format!("DL-{tx_id}"),
-                tx_id: tx_id.to_string(),
-                reason: format!("recovery failed: {error}"),
-                failed_at: std::time::SystemTime::now(),
-                raw_message: raw_message.to_string(),
-            })
-            .await
-        {
-            tracing::error!(
-                tx_id = %tx_id,
-                error = %dl_error,
-                "failed to save dead letter during recovery; transaction will replay on next restart"
-            );
-            return false;
-        }
-        if let Err(c_error) = self
-            .store
-            .complete_transaction(tx_id, mx20022_store::Outcome::Poison)
-            .await
-        {
-            tracing::error!(
-                tx_id = %tx_id,
-                error = %c_error,
-                "failed to mark transaction Poison after dead-letter; transaction will replay on next restart"
-            );
-            return false;
-        }
-        true
+        self.store
+            .poison_transaction(tx_id, &format!("recovery failed: {error}"))
+            .await?;
+        Ok(true)
     }
 
     pub async fn reload_participant_configs(
@@ -1341,1018 +1284,4 @@ fn build_correlation_expectation_setter(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use std::time::{Duration, SystemTime};
-
-    use mx20022_config::RuntimeConfig;
-    use mx20022_runtime_core::transaction_manager::Outcome;
-    use mx20022_store::{Store, TransactionRecord};
-
-    use crate::app::{RuntimeApp, RuntimeBuildError};
-
-    const TEST_CONFIG: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "demo"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  { name = "message-logger", config = {} },
-]
-"#;
-
-    #[tokio::test]
-    async fn builds_runtime_from_valid_config() {
-        let config = RuntimeConfig::parse(TEST_CONFIG).expect("config should parse");
-        let app = RuntimeApp::from_config(&config)
-            .await
-            .expect("app should build");
-
-        assert_eq!(app.pipeline_count().await, 1);
-        assert!(app.accepts_message_type("demo", "pacs.008").await);
-        assert!(!app.accepts_message_type("demo", "pacs.002").await);
-    }
-
-    #[tokio::test]
-    async fn processes_message_through_pipeline() {
-        let config = RuntimeConfig::parse(TEST_CONFIG).expect("config should parse");
-        let app = RuntimeApp::from_config(&config)
-            .await
-            .expect("app should build");
-
-        let report = app
-            .process("demo", "TX-42", "http-in", "pacs.008", "<Document/>")
-            .await
-            .expect("process should succeed");
-
-        assert_eq!(report.outcome, Outcome::Committed);
-    }
-
-    const DUPLICATE_GUARD_CONFIG: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "duplicate-guard"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  { name = "error-response-builder", config = { overwrite_existing = true } },
-  { name = "duplicate-checker", config = { keys = ["message_id"] } },
-]
-"#;
-
-    const OUTBOUND_CONFIG: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[channels.http-out]
-type = "http"
-mode = "client"
-endpoint = "http://127.0.0.1:9/outbox"
-
-[[pipeline]]
-name = "outbound"
-channel_in = "http-in"
-channel_out = "http-out"
-message_types = ["pacs.008"]
-participants = [
-  { name = "acknowledgement-builder", config = {} },
-]
-"#;
-
-    #[tokio::test]
-    async fn duplicate_checker_aborts_pipeline_when_message_id_exists() {
-        let config = RuntimeConfig::parse(DUPLICATE_GUARD_CONFIG).expect("config should parse");
-        let app = RuntimeApp::from_config(&config)
-            .await
-            .expect("app should build");
-
-        let store: Arc<dyn Store> = app.store_handle();
-        let mut key_fields = HashMap::new();
-        key_fields.insert("message_id".to_string(), "MSG-DUP-1".to_string());
-        store
-            .begin_transaction(&TransactionRecord {
-                tx_id: "TX-OLD".to_string(),
-                pipeline: "duplicate-guard".to_string(),
-                source_channel: "http-in".to_string(),
-                message_type: "pacs.008".to_string(),
-                raw_message: "<Document/>".to_string(),
-                state: "COMMITTED".to_string(),
-                received_at: SystemTime::now(),
-                completed_at: Some(SystemTime::now()),
-                key_fields,
-            })
-            .await
-            .expect("seed tx should succeed");
-
-        let xml = "<Document><FIToFICstmrCdtTrf><GrpHdr><MsgId>MSG-DUP-1</MsgId></GrpHdr></FIToFICstmrCdtTrf></Document>";
-        let report = app
-            .process("duplicate-guard", "TX-NEW", "http-in", "pacs.008", xml)
-            .await
-            .expect("process should return report");
-
-        assert_eq!(report.outcome, Outcome::Aborted);
-    }
-
-    #[tokio::test]
-    async fn outbound_delivery_failure_marks_transaction_poison() {
-        let config = RuntimeConfig::parse(OUTBOUND_CONFIG).expect("config should parse");
-        let app = RuntimeApp::from_config(&config)
-            .await
-            .expect("app should build");
-        let err = app
-            .process("outbound", "TX-OUT-1", "http-in", "pacs.008", "<Document/>")
-            .await
-            .expect_err("outbound send should fail");
-        assert!(
-            err.to_string().contains("outbound delivery failed"),
-            "unexpected error: {err}"
-        );
-
-        let record = app
-            .store_handle()
-            .find_by_id("TX-OUT-1")
-            .await
-            .expect("lookup")
-            .expect("record");
-        assert_eq!(record.state, "POISON");
-    }
-
-    const RECOVERY_CONFIG: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "recovery"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  { name = "message-logger", config = {} },
-]
-"#;
-
-    #[tokio::test]
-    async fn recovers_incomplete_transactions_from_store() {
-        let config = RuntimeConfig::parse(RECOVERY_CONFIG).expect("config should parse");
-        let app = RuntimeApp::from_config(&config)
-            .await
-            .expect("app should build");
-
-        let store: Arc<dyn Store> = app.store_handle();
-        store
-            .begin_transaction(&TransactionRecord {
-                tx_id: "TX-REC-1".to_string(),
-                pipeline: "recovery".to_string(),
-                source_channel: "http-in".to_string(),
-                message_type: "pacs.008".to_string(),
-                raw_message: "<Document/>".to_string(),
-                state: "PREPARING".to_string(),
-                received_at: SystemTime::now(),
-                completed_at: None,
-                key_fields: HashMap::new(),
-            })
-            .await
-            .expect("seed tx should succeed");
-
-        let report = app
-            .recover_incomplete_transactions(10)
-            .await
-            .expect("recovery should run");
-        assert_eq!(report.attempted, 1);
-        assert_eq!(report.recovered, 1);
-        assert_eq!(report.failed, 0);
-
-        let updated = store
-            .find_by_id("TX-REC-1")
-            .await
-            .expect("lookup should succeed")
-            .expect("record should exist");
-        assert_eq!(updated.state, "COMMITTED");
-    }
-
-    #[tokio::test]
-    async fn recovery_dead_letters_transactions_that_fail_replay() {
-        // Permanent recovery failures (unknown pipeline) must leave the
-        // recovery query set via dead-letter + Poison.
-        let config = RuntimeConfig::parse(RECOVERY_CONFIG).expect("config should parse");
-        let app = RuntimeApp::from_config(&config)
-            .await
-            .expect("app should build");
-
-        let store: Arc<dyn Store> = app.store_handle();
-        // Seed a tx whose pipeline does not exist in the config, so process()
-        // returns UnknownPipeline and recovery fails deterministically.
-        store
-            .begin_transaction(&TransactionRecord {
-                tx_id: "TX-REC-FAIL".to_string(),
-                pipeline: "nonexistent-pipeline".to_string(),
-                source_channel: "http-in".to_string(),
-                message_type: "pacs.008".to_string(),
-                raw_message: "<Document/>".to_string(),
-                state: "PREPARING".to_string(),
-                received_at: SystemTime::now(),
-                completed_at: None,
-                key_fields: HashMap::new(),
-            })
-            .await
-            .expect("seed tx should succeed");
-
-        let report = app
-            .recover_incomplete_transactions(10)
-            .await
-            .expect("recovery should run");
-        assert_eq!(report.attempted, 1);
-        assert_eq!(report.recovered, 0);
-        assert_eq!(report.failed, 1);
-        assert_eq!(report.dead_lettered, 1);
-
-        // The failed tx is now Poison (outside the recovery query states),
-        // so a second recovery pass does not replay it.
-        let second = app
-            .recover_incomplete_transactions(10)
-            .await
-            .expect("recovery should run");
-        assert_eq!(second.attempted, 0, "failed tx should not replay");
-
-        let updated = store
-            .find_by_id("TX-REC-FAIL")
-            .await
-            .expect("lookup should succeed")
-            .expect("record should exist");
-        assert_eq!(updated.state, "POISON");
-
-        // The raw message is preserved in the dead-letter store for operator
-        // replay once the root cause is fixed.
-        use mx20022_store::DeadLetterQuery;
-        let letters = store
-            .list_dead_letters(DeadLetterQuery {
-                pipeline: None,
-                limit: Some(10),
-            })
-            .await
-            .expect("list dead letters");
-        assert_eq!(letters.len(), 1);
-        assert_eq!(letters[0].tx_id, "TX-REC-FAIL");
-        assert_eq!(letters[0].raw_message, "<Document/>");
-    }
-
-    #[test]
-    fn recovery_quarantine_skips_terminal_and_retryable_errors() {
-        use super::{recovery_should_quarantine, RuntimeBuildError};
-
-        let permanent = RuntimeBuildError::UnknownPipeline("missing".to_string());
-        let retryable = RuntimeBuildError::Outbound("downstream down".to_string());
-
-        assert!(recovery_should_quarantine("PREPARING", &permanent));
-        assert!(!recovery_should_quarantine("COMMITTED", &permanent));
-        assert!(!recovery_should_quarantine("POISON", &permanent));
-        assert!(!recovery_should_quarantine("PREPARING", &retryable));
-        assert!(!recovery_should_quarantine("COMMITTING", &retryable));
-    }
-
-    #[tokio::test]
-    async fn recovery_does_not_poison_already_committed_row() {
-        let config = RuntimeConfig::parse(RECOVERY_CONFIG).expect("config should parse");
-        let app = RuntimeApp::from_config(&config)
-            .await
-            .expect("app should build");
-
-        let store: Arc<dyn Store> = app.store_handle();
-        store
-            .begin_transaction(&TransactionRecord {
-                tx_id: "TX-REC-COMMITTED".to_string(),
-                pipeline: "recovery".to_string(),
-                source_channel: "http-in".to_string(),
-                message_type: "pacs.008".to_string(),
-                raw_message: "<Document/>".to_string(),
-                state: "COMMITTED".to_string(),
-                received_at: SystemTime::now(),
-                completed_at: None,
-                key_fields: HashMap::new(),
-            })
-            .await
-            .expect("seed tx should succeed");
-
-        let quarantined = app
-            .maybe_quarantine_failed_recovery(
-                "TX-REC-COMMITTED",
-                "PREPARING",
-                "<Document/>",
-                &RuntimeBuildError::UnknownPipeline("missing".to_string()),
-            )
-            .await;
-        assert!(!quarantined);
-
-        let updated = store
-            .find_by_id("TX-REC-COMMITTED")
-            .await
-            .expect("lookup should succeed")
-            .expect("record should exist");
-        assert_eq!(updated.state, "COMMITTED");
-    }
-
-    const RELOAD_CONFIG_BASE: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "reloadable"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  { name = "rate-limiter", config = { rate_per_second = 10, burst = 20, scope = "global" } },
-  { name = "message-logger", config = { tag = "v1" } },
-]
-"#;
-
-    const RELOAD_CONFIG_UPDATED: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "reloadable"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  { name = "rate-limiter", config = { rate_per_second = 100, burst = 200, scope = "source_channel" } },
-  { name = "message-logger", config = { tag = "v2" } },
-]
-"#;
-
-    const RELOAD_CONFIG_TOPOLOGY_CHANGE: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "reloadable"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  { name = "message-logger", config = { tag = "v2" } },
-]
-"#;
-
-    #[tokio::test]
-    async fn reloads_participant_configs_when_topology_is_unchanged() {
-        let base = RuntimeConfig::parse(RELOAD_CONFIG_BASE).expect("base config should parse");
-        let app = RuntimeApp::from_config(&base)
-            .await
-            .expect("app should build");
-        let updated =
-            RuntimeConfig::parse(RELOAD_CONFIG_UPDATED).expect("updated config should parse");
-
-        let report = app
-            .reload_participant_configs(&updated)
-            .await
-            .expect("reload should succeed");
-        assert_eq!(report.pipelines_reloaded, 1);
-        assert_eq!(report.participants_reloaded, 2);
-    }
-
-    #[tokio::test]
-    async fn rejects_reload_when_participant_topology_changes() {
-        let base = RuntimeConfig::parse(RELOAD_CONFIG_BASE).expect("base config should parse");
-        let app = RuntimeApp::from_config(&base)
-            .await
-            .expect("app should build");
-        let changed = RuntimeConfig::parse(RELOAD_CONFIG_TOPOLOGY_CHANGE)
-            .expect("changed config should parse");
-
-        let error = app
-            .reload_participant_configs(&changed)
-            .await
-            .expect_err("reload should fail");
-        assert!(
-            error
-                .to_string()
-                .contains("participant order/topology changed"),
-            "unexpected error: {error}"
-        );
-    }
-
-    const TIMEOUT_CONFIG: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "timeout-pipeline"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-timeout_ms = 1
-participants = [
-  { name = "slow", config = { sleep_ms = 100 } },
-]
-"#;
-
-    #[tokio::test]
-    async fn timeout_forces_poison_state() {
-        let config = RuntimeConfig::parse(TIMEOUT_CONFIG).expect("config should parse");
-        let app = RuntimeApp::from_config(&config)
-            .await
-            .expect("app should build");
-
-        let err = app
-            .process(
-                "timeout-pipeline",
-                "TX-TO-1",
-                "http-in",
-                "pacs.008",
-                "<Document/>",
-            )
-            .await
-            .expect_err("should timeout");
-
-        assert!(
-            err.to_string().contains("timed out"),
-            "unexpected error: {err}"
-        );
-
-        let record = app
-            .store_handle()
-            .find_by_id("TX-TO-1")
-            .await
-            .expect("lookup")
-            .expect("record");
-        assert_eq!(record.state, "POISON");
-    }
-
-    const CORRELATION_MATCH_CONFIG: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "correlation-match"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  { name = "correlation-key-setter", config = { correlation_key = "MSG-CORR-1", expected_message_type = "pacs.002" } },
-]
-"#;
-
-    #[tokio::test]
-    async fn correlation_match_response_invoked_for_committed_transaction() {
-        let config = RuntimeConfig::parse(CORRELATION_MATCH_CONFIG).expect("config should parse");
-        let app = RuntimeApp::from_config(&config)
-            .await
-            .expect("app should build");
-
-        // Seed the store with a pending expectation that our lookup key will match
-        let store: Arc<dyn Store> = app.store_handle();
-        store
-            .save_expectation(&mx20022_store::Expectation {
-                id: "EXP-MATCH-1".to_string(),
-                correlation_key: "MSG-CORR-1".to_string(),
-                expected_message_type: "pacs.002".to_string(),
-                timeout_at: SystemTime::now() + Duration::from_secs(60),
-            })
-            .await
-            .expect("seed expectation should succeed");
-
-        let report = app
-            .process(
-                "correlation-match",
-                "TX-CORR-1",
-                "http-in",
-                "pacs.008",
-                "<Document/>",
-            )
-            .await
-            .expect("process should succeed");
-
-        assert_eq!(report.outcome, Outcome::Committed);
-
-        // The expectation should have been matched (no longer pending)
-        let pending = store
-            .count_pending_expectations()
-            .await
-            .expect("count should succeed");
-        assert_eq!(
-            pending, 0,
-            "expectation should have been matched and removed from pending"
-        );
-    }
-
-    const CORRELATION_REGISTER_CONFIG: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "correlation-register"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  { name = "correlation-expectation-setter", config = { expectation_id = "EXP-REG-1", correlation_key = "MSG-CORR-2", expected_message_type = "pacs.002", timeout_ms = 60000 } },
-]
-"#;
-
-    #[tokio::test]
-    async fn correlation_register_invoked_for_committed_transaction() {
-        let config =
-            RuntimeConfig::parse(CORRELATION_REGISTER_CONFIG).expect("config should parse");
-        let app = RuntimeApp::from_config(&config)
-            .await
-            .expect("app should build");
-
-        let report = app
-            .process(
-                "correlation-register",
-                "TX-CORR-2",
-                "http-in",
-                "pacs.008",
-                "<Document/>",
-            )
-            .await
-            .expect("process should succeed");
-
-        assert_eq!(report.outcome, Outcome::Committed);
-
-        // The expectation should have been registered in the store
-        let store: Arc<dyn Store> = app.store_handle();
-        let pending = store
-            .load_pending_expectations()
-            .await
-            .expect("load should succeed");
-        assert_eq!(pending.len(), 1, "expectation should have been registered");
-        assert_eq!(pending[0].id, "EXP-REG-1");
-        assert_eq!(pending[0].correlation_key, "MSG-CORR-2");
-        assert_eq!(pending[0].expected_message_type, "pacs.002");
-    }
-
-    // ── Builder config tests: happy-path ───────────────────────────
-
-    macro_rules! builder_config {
-        ($name:expr, $config:expr) => {
-            format!(
-                r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "test-pipeline"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  {{ name = "{}", config = {{ {} }} }},
-]
-"#,
-                $name, $config
-            )
-        };
-    }
-
-    #[tokio::test]
-    async fn build_message_logger_extracts_tag() {
-        let toml = builder_config!("message-logger", "tag = 'audit'");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(app.is_ok(), "message-logger with tag should build");
-    }
-
-    #[tokio::test]
-    async fn build_business_rule_validator_extracts_scheme() {
-        for scheme in &["fednow", "sepa", "cbpr"] {
-            let toml = builder_config!("business-rule-validator", format!("scheme = '{}'", scheme));
-            let config = RuntimeConfig::parse(&toml).expect("config should parse");
-            let app = RuntimeApp::from_config(&config).await;
-            assert!(
-                app.is_ok(),
-                "business-rule-validator with scheme '{}' should build",
-                scheme
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn build_duplicate_checker_extracts_keys() {
-        let toml = builder_config!(
-            "duplicate-checker",
-            "keys = ['message_id', 'end_to_end_id', 'uetr']"
-        );
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(app.is_ok(), "duplicate-checker with keys should build");
-    }
-
-    #[tokio::test]
-    async fn build_routing_engine_extracts_rules() {
-        let toml = builder_config!(
-            "routing-engine",
-            "default_route = 'eu-out', rules = [{destination = 'us-out', message_type = 'pacs.008'}]"
-        );
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(app.is_ok(), "routing-engine with rules should build");
-    }
-
-    #[tokio::test]
-    async fn build_rate_limiter_extracts_scope() {
-        for scope in &["global", "message_type", "source_channel"] {
-            let toml = builder_config!(
-                "rate-limiter",
-                format!("rate_per_second = 50.0, burst = 100.0, scope = '{}'", scope)
-            );
-            let config = RuntimeConfig::parse(&toml).expect("config should parse");
-            let app = RuntimeApp::from_config(&config).await;
-            assert!(
-                app.is_ok(),
-                "rate-limiter with scope '{}' should build",
-                scope
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn build_circuit_breaker_extracts_threshold() {
-        let toml = builder_config!("circuit-breaker", "failure_threshold = 10, open_ms = 5000");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(app.is_ok(), "circuit-breaker with threshold should build");
-    }
-
-    #[tokio::test]
-    async fn build_status_response_builder_extracts_auto_pacs002() {
-        let toml = builder_config!("status-response-builder", "auto_pacs002 = false");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(
-            app.is_ok(),
-            "status-response-builder with auto_pacs002 should build"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_acknowledgement_builder_extracts_overwrite() {
-        let toml = builder_config!("acknowledgement-builder", "overwrite_existing = true");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(
-            app.is_ok(),
-            "acknowledgement-builder with overwrite should build"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_error_response_builder_extracts_overwrite() {
-        let toml = builder_config!("error-response-builder", "overwrite_existing = true");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(
-            app.is_ok(),
-            "error-response-builder with overwrite should build"
-        );
-    }
-
-    // ── Builder config tests: invalid config rejection ─────────────
-
-    #[tokio::test]
-    async fn build_business_rule_validator_rejects_unknown_scheme() {
-        let toml = builder_config!("business-rule-validator", "scheme = 'unknown-scheme'");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let err = match RuntimeApp::from_config(&config).await {
-            Ok(_) => panic!("unknown scheme should fail"),
-            Err(e) => e,
-        };
-        assert!(
-            err.to_string().contains("unknown-scheme"),
-            "error should mention the bad scheme: {}",
-            err
-        );
-    }
-
-    #[tokio::test]
-    async fn build_duplicate_checker_rejects_unknown_key() {
-        let toml = builder_config!("duplicate-checker", "keys = ['bogus_field']");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let err = match RuntimeApp::from_config(&config).await {
-            Ok(_) => panic!("unknown key should fail"),
-            Err(e) => e,
-        };
-        assert!(
-            err.to_string().contains("bogus_field"),
-            "error should mention the bad key: {}",
-            err
-        );
-    }
-
-    #[tokio::test]
-    async fn build_routing_engine_rejects_rule_without_destination() {
-        let toml = builder_config!("routing-engine", "rules = [{message_type = 'pacs.008'}]");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let err = match RuntimeApp::from_config(&config).await {
-            Ok(_) => panic!("rule without destination should fail"),
-            Err(e) => e,
-        };
-        assert!(
-            err.to_string().contains("destination"),
-            "error should mention missing destination: {}",
-            err
-        );
-    }
-
-    #[tokio::test]
-    async fn build_rate_limiter_rejects_unknown_scope() {
-        let toml = builder_config!("rate-limiter", "scope = 'per_participant'");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let err = match RuntimeApp::from_config(&config).await {
-            Ok(_) => panic!("unknown scope should fail"),
-            Err(e) => e,
-        };
-        assert!(
-            err.to_string().contains("per_participant"),
-            "error should mention the bad scope: {}",
-            err
-        );
-    }
-
-    // ── Builder config tests: graceful handling of invalid types ───
-
-    #[tokio::test]
-    async fn build_message_logger_handles_non_string_tag() {
-        let toml = builder_config!("message-logger", "tag = 12345");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(app.is_ok(), "message-logger should ignore non-string tag");
-    }
-
-    #[tokio::test]
-    async fn build_circuit_breaker_handles_non_integer_threshold() {
-        let toml = builder_config!("circuit-breaker", "failure_threshold = 'not-a-number'");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(
-            app.is_ok(),
-            "circuit-breaker should ignore non-integer threshold"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_status_response_builder_handles_non_bool_auto() {
-        let toml = builder_config!("status-response-builder", "auto_pacs002 = 'yes'");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(
-            app.is_ok(),
-            "status-response-builder should ignore non-bool auto_pacs002"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_acknowledgement_builder_handles_non_bool_overwrite() {
-        let toml = builder_config!("acknowledgement-builder", "overwrite_existing = 'yes'");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(
-            app.is_ok(),
-            "acknowledgement-builder should ignore non-bool overwrite"
-        );
-    }
-
-    #[tokio::test]
-    async fn build_error_response_builder_handles_non_bool_overwrite() {
-        let toml = builder_config!("error-response-builder", "overwrite_existing = 'yes'");
-        let config = RuntimeConfig::parse(&toml).expect("config should parse");
-        let app = RuntimeApp::from_config(&config).await;
-        assert!(
-            app.is_ok(),
-            "error-response-builder should ignore non-bool overwrite"
-        );
-    }
-
-    // ── T6: Negative Config Path Tests ───────────────────────────────────────
-
-    const UNSUPPORTED_STORE_BACKEND_CONFIG: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "mongodb"
-url = "mongodb://localhost:27017/test"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "demo"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  { name = "message-logger", config = {} },
-]
-"#;
-
-    #[tokio::test]
-    async fn unsupported_store_backend_returns_error() {
-        let config =
-            RuntimeConfig::parse(UNSUPPORTED_STORE_BACKEND_CONFIG).expect("config should parse");
-        match RuntimeApp::from_config(&config).await {
-            Err(RuntimeBuildError::UnsupportedStoreBackend(backend)) => {
-                assert_eq!(backend, "mongodb");
-            }
-            Err(other) => panic!("expected UnsupportedStoreBackend, got: {:?}", other),
-            Ok(_) => panic!("should reject unsupported store backend"),
-        }
-    }
-
-    const INCOMPATIBLE_OUTBOUND_CHANNEL_CONFIG: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "bad-outbound"
-channel_in = "http-in"
-channel_out = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  { name = "message-logger", config = {} },
-]
-"#;
-
-    #[tokio::test]
-    async fn incompatible_outbound_channel_returns_error() {
-        // Config validation only checks that channel_out *exists* in the
-        // channels map — it does not verify type/mode compatibility.
-        // from_config catches the case when the referenced channel cannot
-        // serve as an outbound (e.g., a server-mode channel).
-        let config = RuntimeConfig::parse(INCOMPATIBLE_OUTBOUND_CHANNEL_CONFIG)
-            .expect("config should parse (validation passes)");
-        match RuntimeApp::from_config(&config).await {
-            Err(RuntimeBuildError::Channel(msg)) => {
-                assert!(
-                    msg.contains("unsupported outbound channel"),
-                    "error should describe unsupported outbound, got: {}",
-                    msg
-                );
-                assert!(
-                    msg.contains("http-in"),
-                    "error should mention the channel name, got: {}",
-                    msg
-                );
-            }
-            Err(other) => panic!("expected Channel error, got: {:?}", other),
-            Ok(_) => panic!("should reject server-mode channel as outbound"),
-        }
-    }
-
-    const UNKNOWN_PARTICIPANT_CONFIG: &str = r#"
-[runtime]
-name = "test-runtime"
-instance_id = "local-01"
-
-[store]
-backend = "sqlite"
-url = "sqlite::memory:"
-
-[channels.http-in]
-type = "http"
-mode = "server"
-bind = "127.0.0.1:0"
-
-[[pipeline]]
-name = "demo"
-channel_in = "http-in"
-message_types = ["pacs.008"]
-participants = [
-  { name = "nonexistent-participant", config = {} },
-]
-"#;
-
-    #[tokio::test]
-    async fn unknown_participant_name_returns_error() {
-        let config = RuntimeConfig::parse(UNKNOWN_PARTICIPANT_CONFIG).expect("config should parse");
-        match RuntimeApp::from_config(&config).await {
-            Err(RuntimeBuildError::UnknownParticipant(name)) => {
-                assert_eq!(name, "nonexistent-participant");
-            }
-            Err(other) => panic!("expected UnknownParticipant, got: {:?}", other),
-            Ok(_) => panic!("should reject unknown participant name"),
-        }
-    }
-}
+mod tests;

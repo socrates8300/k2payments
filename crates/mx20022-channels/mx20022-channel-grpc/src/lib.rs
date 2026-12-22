@@ -11,11 +11,15 @@ use mx20022_channels::{
     ChannelError, ChannelHealth, DeliveryReceipt, InboundChannel, InboundMessage, OutboundChannel,
     OutboundMessage,
 };
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 
+// tonic::Status is inherently large (>=176 bytes) and the generated client/
+// server signatures return it by value; the lint cannot be satisfied without
+// changing tonic's API, so allow it on the generated module only.
+#[allow(clippy::result_large_err)]
 pub mod proto {
     tonic::include_proto!("mx20022.runtime.channel.grpc.v1");
 }
@@ -33,7 +37,7 @@ pub struct GrpcInboundConfig {
 pub struct GrpcInboundChannel {
     config: GrpcInboundConfig,
     paused: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: watch::Sender<bool>,
 }
 
 impl GrpcInboundChannel {
@@ -41,7 +45,7 @@ impl GrpcInboundChannel {
         Self {
             config,
             paused: Arc::new(AtomicBool::new(false)),
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown: watch::Sender::new(false),
         }
     }
 
@@ -50,10 +54,11 @@ impl GrpcInboundChannel {
         listener: tokio::net::TcpListener,
         sender: mpsc::Sender<InboundMessage>,
     ) -> Result<(), ChannelError> {
+        let mut shutdown = self.shutdown.subscribe();
         let service = InboundService {
             sender,
             paused: Arc::clone(&self.paused),
-            shutdown: Arc::clone(&self.shutdown),
+            shutdown: shutdown.clone(),
             auth: self.config.auth.clone(),
         };
 
@@ -71,7 +76,9 @@ impl GrpcInboundChannel {
             .add_service(proto::runtime_channel_server::RuntimeChannelServer::new(
                 service,
             ))
-            .serve_with_incoming(TcpListenerStream::new(listener))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                let _ = shutdown.wait_for(|stopping| *stopping).await;
+            })
             .await
             .map_err(|e| ChannelError::new(format!("grpc inbound server failed: {e}")))
     }
@@ -81,7 +88,7 @@ impl GrpcInboundChannel {
 struct InboundService {
     sender: mpsc::Sender<InboundMessage>,
     paused: Arc<AtomicBool>,
-    shutdown: Arc<AtomicBool>,
+    shutdown: watch::Receiver<bool>,
     auth: InboundAuthConfig,
 }
 
@@ -91,7 +98,7 @@ impl proto::runtime_channel_server::RuntimeChannel for InboundService {
         &self,
         request: Request<proto::InboundEnvelope>,
     ) -> Result<Response<proto::DeliveryAck>, Status> {
-        if self.shutdown.load(Ordering::Relaxed) {
+        if *self.shutdown.borrow() {
             return Err(Status::unavailable("channel shutting down"));
         }
         if self.paused.load(Ordering::Relaxed) {
@@ -147,40 +154,20 @@ impl InboundChannel for GrpcInboundChannel {
             ChannelError::new(format!("invalid grpc bind {}: {e}", self.config.bind))
         })?;
 
-        let service = InboundService {
-            sender,
-            paused: Arc::clone(&self.paused),
-            shutdown: Arc::clone(&self.shutdown),
-            auth: self.config.auth.clone(),
-        };
-
-        let mut builder = Server::builder();
-        if let Some(identity) = self.load_inbound_identity()? {
-            let tls = ServerTlsConfig::new().identity(identity);
-            builder = builder
-                .tls_config(tls)
-                .map_err(|e| ChannelError::new(format!("grpc inbound tls config failed: {e}")))?;
-        } else {
-            tracing::warn!(channel = %self.config.name, bind = %self.config.bind, "grpc inbound channel starting without TLS");
-        }
-
-        builder
-            .add_service(proto::runtime_channel_server::RuntimeChannelServer::new(
-                service,
-            ))
-            .serve(socket)
+        let listener = tokio::net::TcpListener::bind(socket)
             .await
-            .map_err(|e| ChannelError::new(format!("grpc inbound server failed: {e}")))
+            .map_err(|e| ChannelError::new(format!("grpc bind failed: {e}")))?;
+        self.run_with_listener(listener, sender).await
     }
 
     async fn shutdown(&self) -> Result<(), ChannelError> {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.send_replace(true);
         Ok(())
     }
 
     async fn health(&self) -> Result<ChannelHealth, ChannelError> {
         Ok(ChannelHealth {
-            ok: !self.shutdown.load(Ordering::Relaxed),
+            ok: !*self.shutdown.borrow(),
             message: Some(if self.paused.load(Ordering::Relaxed) {
                 "paused".to_string()
             } else {
@@ -245,7 +232,7 @@ impl GrpcOutboundChannel {
                 .tls_config(tls)
                 .map_err(|e| ChannelError::new(format!("grpc tls config failed: {e}")))?
         } else {
-            tracing::warn!(channel = %self.config.name, endpoint = %self.config.endpoint, "grpc outbound channel using plaintext endpoint");
+            tracing::warn!(channel = %self.config.name, "grpc outbound channel using plaintext endpoint");
             endpoint
         };
         let channel = endpoint
@@ -323,20 +310,15 @@ impl OutboundChannel for GrpcOutboundChannel {
 mod tests {
     use std::time::Duration;
 
-    use mx20022_channels::{OutboundChannel, OutboundMessage};
+    use mx20022_channels::{InboundChannel, OutboundChannel, OutboundMessage};
 
     use super::{GrpcInboundChannel, GrpcInboundConfig, GrpcOutboundChannel, GrpcOutboundConfig};
 
     #[tokio::test]
     async fn outbound_sends_to_inbound() {
-        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                eprintln!("skipping grpc outbound/inbound test: {error}");
-                return;
-            }
-            Err(error) => panic!("bind listener: {error}"),
-        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
         let local_addr = listener.local_addr().expect("local addr");
         let inbound = GrpcInboundChannel::new(GrpcInboundConfig {
             name: "grpc-in".to_string(),
@@ -347,9 +329,7 @@ mod tests {
         });
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let runner = inbound.clone();
-        tokio::spawn(async move {
-            let _ = runner.run_with_listener(listener, tx).await;
-        });
+        let server = tokio::spawn(async move { runner.run_with_listener(listener, tx).await });
 
         assert!(
             mx20022_channels::wait_for_tcp(local_addr.to_string(), Duration::from_secs(2)).await,
@@ -376,5 +356,12 @@ mod tests {
             .expect("should receive inbound")
             .expect("message should be present");
         assert_eq!(message.raw, "<Document/>");
+        inbound.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("gRPC must stop with an idle client connected")
+            .unwrap()
+            .unwrap();
+        assert!(rx.recv().await.is_none());
     }
 }

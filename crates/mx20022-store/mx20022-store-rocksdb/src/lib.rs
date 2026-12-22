@@ -23,6 +23,8 @@ const INDEX_SEP: &str = "\0";
 pub struct RocksDbStore {
     path: String,
     db: Arc<DB>,
+    // WriteBatch publishes atomically, but reads used to build it need exclusion too.
+    writes: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RocksDbStore {
@@ -35,7 +37,22 @@ impl RocksDbStore {
         Ok(Self {
             path,
             db: Arc::new(db),
+            writes: Arc::default(),
         })
+    }
+
+    async fn write(
+        &self,
+        operation: impl FnOnce(&DB) -> Result<(), StoreError> + Send + 'static,
+    ) -> Result<(), StoreError> {
+        let db = Arc::clone(&self.db);
+        let guard = self.writes.clone().lock_owned().await;
+        run_blocking(move || {
+            // Keep the lock even if the awaiting task is cancelled.
+            let _guard = guard;
+            operation(&db)
+        })
+        .await
     }
 
     pub fn path(&self) -> &str {
@@ -46,26 +63,10 @@ impl RocksDbStore {
 #[async_trait]
 impl Store for RocksDbStore {
     async fn begin_transaction(&self, record: &TransactionRecord) -> Result<(), StoreError> {
-        let db = Arc::clone(&self.db);
         let record = record.clone();
-        run_blocking(move || {
-            let tx_key = tx_key(&record.tx_id);
-            let value = transaction_to_value(&record);
-            let existing = load_tx_by_id(&db, &record.tx_id)?;
-
-            let mut batch = WriteBatch::default();
-            if let Some(existing) = existing.as_ref() {
-                remove_transaction_indexes(&mut batch, existing);
-            }
-
-            let data = serde_json::to_vec(&value)
-                .map_err(|e| StoreError::new(format!("value encode failed: {e}")))?;
-            batch.put(tx_key.as_bytes(), data);
-            insert_transaction_indexes(&mut batch, &record);
-
-            db.write(batch)
-                .map_err(|e| StoreError::new(format!("rocksdb batch write failed: {e}")))?;
-            Ok(())
+        self.write(move |db| {
+            let previous = load_tx_by_id(db, &record.tx_id)?;
+            write_record(db, previous.as_ref(), &record, WriteBatch::default())
         })
         .await
     }
@@ -75,33 +76,80 @@ impl Store for RocksDbStore {
         tx_id: &str,
         update: TransactionUpdate,
     ) -> Result<(), StoreError> {
-        let mut record = self
-            .find_by_id(tx_id)
-            .await?
-            .ok_or_else(|| StoreError::new(format!("transaction not found: {tx_id}")))?;
-
-        if let Some(state) = update.state {
-            record.state = state;
-        }
-        if update.error.is_some() && record.completed_at.is_none() {
-            record.completed_at = Some(SystemTime::now());
-        }
-        self.begin_transaction(&record).await
+        let tx_id = tx_id.to_owned();
+        self.write(move |db| {
+            let previous = required_record(db, &tx_id)?;
+            let mut record = previous.clone();
+            if let Some(state) = update.state {
+                record.state = state;
+            }
+            if update.error.is_some() && record.completed_at.is_none() {
+                record.completed_at = Some(SystemTime::now());
+            }
+            write_record(db, Some(&previous), &record, WriteBatch::default())
+        })
+        .await
     }
 
     async fn complete_transaction(&self, tx_id: &str, outcome: Outcome) -> Result<(), StoreError> {
         let state = match outcome {
             Outcome::Committed => "COMMITTED",
             Outcome::Aborted => "ABORTED",
-            Outcome::Poison => "POISON",
+            Outcome::Poison => {
+                return self
+                    .poison_transaction(tx_id, "pipeline outcome poison")
+                    .await
+            }
         };
-        self.update_transaction(
-            tx_id,
-            TransactionUpdate {
-                state: Some(state.to_string()),
-                error: None,
-            },
-        )
+        let tx_id = tx_id.to_owned();
+        self.write(move |db| {
+            let previous = required_record(db, &tx_id)?;
+            let mut record = previous.clone();
+            record.state = state.to_owned();
+            record.completed_at = Some(SystemTime::now());
+            write_record(db, Some(&previous), &record, WriteBatch::default())
+        })
+        .await
+    }
+
+    async fn poison_transaction(&self, tx_id: &str, reason: &str) -> Result<(), StoreError> {
+        let tx_id = tx_id.to_owned();
+        let reason = reason.to_owned();
+        self.write(move |db| {
+            let previous = required_record(db, &tx_id)?;
+            let key = format!("dl:DL-{tx_id}");
+            if !matches!(
+                previous.state.as_str(),
+                "RECEIVED" | "PREPARING" | "PREPARED" | "COMMITTING" | "ABORTING"
+            ) {
+                return Err(StoreError::new(format!(
+                    "transaction is not in flight: {tx_id}"
+                )));
+            }
+            if db
+                .get(&key)
+                .map_err(|e| StoreError::new(format!("dead letter lookup failed: {e}")))?
+                .is_some()
+            {
+                return Err(StoreError::new(format!(
+                    "dead letter already exists for {tx_id}"
+                )));
+            }
+            let failed_at = SystemTime::now();
+            let mut record = previous.clone();
+            record.state = "POISON".to_owned();
+            record.completed_at = Some(failed_at);
+            let letter = DeadLetter {
+                id: format!("DL-{tx_id}"),
+                tx_id,
+                reason,
+                failed_at,
+                raw_message: record.raw_message.clone(),
+            };
+            let mut batch = WriteBatch::default();
+            batch.put(key, encode_dead_letter(&letter)?);
+            write_record(db, Some(&previous), &record, batch)
+        })
         .await
     }
 
@@ -110,7 +158,6 @@ impl Store for RocksDbStore {
         tx_id: &str,
         entry: ContextEntry,
     ) -> Result<(), StoreError> {
-        let db = Arc::clone(&self.db);
         let written = encode_time(entry.written_at);
         let key = format!("ctx:{tx_id}:{written}:{}", entry.key);
         let value = json!({
@@ -119,7 +166,7 @@ impl Store for RocksDbStore {
             "writer": entry.writer,
             "written_at": written,
         });
-        run_blocking(move || put_value(&db, &key, &value)).await
+        self.write(move |db| put_value(db, &key, &value)).await
     }
 
     async fn batch_append_context_entries(
@@ -130,10 +177,9 @@ impl Store for RocksDbStore {
         if entries.is_empty() {
             return Ok(());
         }
-        let db = Arc::clone(&self.db);
         let tx_id = tx_id.to_string();
         let entries = entries.to_vec();
-        run_blocking(move || {
+        self.write(move |db| {
             let mut batch = WriteBatch::default();
             for entry in &entries {
                 let written = encode_time(entry.written_at);
@@ -302,7 +348,6 @@ impl Store for RocksDbStore {
     }
 
     async fn save_expectation(&self, exp: &Expectation) -> Result<(), StoreError> {
-        let db = Arc::clone(&self.db);
         let key = format!("exp:{}", exp.id);
         let value = json!({
             "id": exp.id,
@@ -312,7 +357,7 @@ impl Store for RocksDbStore {
             "state": "PENDING",
             "matched_tx_id": Value::Null,
         });
-        run_blocking(move || put_value(&db, &key, &value)).await
+        self.write(move |db| put_value(db, &key, &value)).await
     }
 
     async fn load_pending_expectations(&self) -> Result<Vec<Expectation>, StoreError> {
@@ -338,10 +383,9 @@ impl Store for RocksDbStore {
     }
 
     async fn update_expectation(&self, id: &str, update: ExpUpdate) -> Result<(), StoreError> {
-        let db = Arc::clone(&self.db);
         let id = id.to_string();
         let key = format!("exp:{id}");
-        run_blocking(move || {
+        self.write(move |db| {
             let raw = db
                 .get(&key)
                 .map_err(|e| StoreError::new(format!("rocksdb get failed: {e}")))?;
@@ -356,22 +400,19 @@ impl Store for RocksDbStore {
             if let Some(matched_tx_id) = update.matched_tx_id {
                 value["matched_tx_id"] = Value::String(matched_tx_id);
             }
-            put_value(&db, &key, &value)
+            put_value(db, &key, &value)
         })
         .await
     }
 
     async fn save_dead_letter(&self, letter: &DeadLetter) -> Result<(), StoreError> {
-        let db = Arc::clone(&self.db);
         let key = format!("dl:{}", letter.id);
-        let value = json!({
-            "id": letter.id,
-            "tx_id": letter.tx_id,
-            "reason": letter.reason,
-            "failed_at": encode_time(letter.failed_at),
-            "raw_message": letter.raw_message,
-        });
-        run_blocking(move || put_value(&db, &key, &value)).await
+        let bytes = encode_dead_letter(letter)?;
+        self.write(move |db| {
+            db.put(key, bytes)
+                .map_err(|e| StoreError::new(format!("dead letter write failed: {e}")))
+        })
+        .await
     }
 
     async fn list_dead_letters(
@@ -411,19 +452,33 @@ impl Store for RocksDbStore {
     }
 
     async fn replay_dead_letter(&self, id: &str) -> Result<(), StoreError> {
-        let db = Arc::clone(&self.db);
         let id = id.to_string();
         let key = format!("dl:{id}");
-        run_blocking(move || {
-            let exists = db
+        self.write(move |db| {
+            let raw = db
                 .get(&key)
                 .map_err(|e| StoreError::new(format!("rocksdb get failed: {e}")))?;
-            if exists.is_none() {
+            let Some(bytes) = raw else {
                 return Err(StoreError::new(format!("dead letter not found: {id}")));
+            };
+            let value: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| StoreError::new(format!("dead letter decode failed: {e}")))?;
+            let letter = dead_letter_from_value(&value)?;
+
+            let existing = required_record(db, &letter.tx_id)?;
+            if existing.state != "POISON" || existing.raw_message != letter.raw_message {
+                return Err(StoreError::new(format!(
+                    "dead letter {id} has no matching POISON transaction {}",
+                    letter.tx_id
+                )));
             }
-            db.delete(&key)
-                .map_err(|e| StoreError::new(format!("rocksdb delete failed: {e}")))?;
-            Ok(())
+            let mut updated = existing.clone();
+            updated.state = "RECEIVED".to_string();
+            updated.completed_at = None;
+
+            let mut batch = WriteBatch::default();
+            batch.delete(key.as_bytes());
+            write_record(db, Some(&existing), &updated, batch)
         })
         .await
     }
@@ -454,8 +509,7 @@ impl Store for RocksDbStore {
     }
 
     async fn shutdown(&self) -> Result<(), StoreError> {
-        let db = Arc::clone(&self.db);
-        run_blocking(move || {
+        self.write(move |db| {
             db.flush()
                 .map_err(|e| StoreError::new(format!("rocksdb flush failed: {e}")))
         })
@@ -609,6 +663,39 @@ fn put_value(db: &DB, key: &str, value: &Value) -> Result<(), StoreError> {
         .map_err(|e| StoreError::new(format!("rocksdb put failed: {e}")))
 }
 
+fn required_record(db: &DB, tx_id: &str) -> Result<TransactionRecord, StoreError> {
+    load_tx_by_id(db, tx_id)?
+        .ok_or_else(|| StoreError::new(format!("transaction not found: {tx_id}")))
+}
+
+fn write_record(
+    db: &DB,
+    previous: Option<&TransactionRecord>,
+    record: &TransactionRecord,
+    mut batch: WriteBatch,
+) -> Result<(), StoreError> {
+    if let Some(previous) = previous {
+        remove_transaction_indexes(&mut batch, previous);
+    }
+    let encoded = serde_json::to_vec(&transaction_to_value(record))
+        .map_err(|e| StoreError::new(format!("transaction encode failed: {e}")))?;
+    batch.put(tx_key(&record.tx_id), encoded);
+    insert_transaction_indexes(&mut batch, record);
+    db.write(batch)
+        .map_err(|e| StoreError::new(format!("rocksdb batch write failed: {e}")))
+}
+
+fn encode_dead_letter(letter: &DeadLetter) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec(&json!({
+        "id": letter.id,
+        "tx_id": letter.tx_id,
+        "reason": letter.reason,
+        "failed_at": encode_time(letter.failed_at),
+        "raw_message": letter.raw_message,
+    }))
+    .map_err(|e| StoreError::new(format!("dead letter encode failed: {e}")))
+}
+
 fn load_tx_by_id(db: &DB, tx_id: &str) -> Result<Option<TransactionRecord>, StoreError> {
     let key = tx_key(tx_id);
     let raw = db
@@ -725,7 +812,10 @@ mod tests {
     use std::collections::HashMap;
     use std::time::SystemTime;
 
-    use mx20022_store::{Outcome, Store, StoreQuery, TransactionRecord, TransactionUpdate};
+    use mx20022_store::{
+        DeadLetter, DeadLetterQuery, Outcome, Store, StoreQuery, TransactionRecord,
+        TransactionUpdate,
+    };
     use tempfile::TempDir;
 
     use super::RocksDbStore;
@@ -868,5 +958,201 @@ mod tests {
             .expect("query");
         assert_eq!(committed.total, 1);
         assert_eq!(committed.records[0].tx_id, "tx-1");
+    }
+
+    #[tokio::test]
+    async fn replay_dead_letter_resets_row_and_state_index() {
+        let dir = TempDir::new().expect("tempdir");
+        let store = RocksDbStore::open(dir.path().to_string_lossy().to_string()).expect("store");
+
+        store
+            .begin_transaction(&sample_record("tx-rp", "RECEIVED", "p1"))
+            .await
+            .expect("begin");
+        store
+            .complete_transaction("tx-rp", Outcome::Poison)
+            .await
+            .expect("poison");
+        store
+            .save_dead_letter(&DeadLetter {
+                id: "DL-tx-rp".to_string(),
+                tx_id: "tx-rp".to_string(),
+                reason: "outbound delivery failed".to_string(),
+                failed_at: SystemTime::now(),
+                raw_message: "<Document/>".to_string(),
+            })
+            .await
+            .expect("save dead letter");
+
+        store
+            .replay_dead_letter("DL-tx-rp")
+            .await
+            .expect("replay should succeed");
+
+        let record = store
+            .find_by_id("tx-rp")
+            .await
+            .expect("find")
+            .expect("record must survive replay");
+        assert_eq!(record.state, "RECEIVED");
+        assert!(record.completed_at.is_none());
+        assert_eq!(record.raw_message, "<Document/>");
+
+        let letters = store
+            .list_dead_letters(DeadLetterQuery {
+                pipeline: None,
+                limit: None,
+            })
+            .await
+            .expect("list");
+        assert!(letters.is_empty(), "replayed letter must be consumed");
+
+        // The state index must move with the row so recovery queries see it.
+        let received = store
+            .query(StoreQuery {
+                pipeline: None,
+                message_type: None,
+                state: Some("RECEIVED".to_string()),
+                since: None,
+                until: None,
+                limit: None,
+            })
+            .await
+            .expect("query");
+        assert_eq!(received.total, 1);
+        let poison = store
+            .query(StoreQuery {
+                pipeline: None,
+                message_type: None,
+                state: Some("POISON".to_string()),
+                since: None,
+                until: None,
+                limit: None,
+            })
+            .await
+            .expect("query");
+        assert_eq!(poison.total, 0);
+    }
+
+    #[tokio::test]
+    async fn replay_dead_letter_keeps_letter_when_transaction_row_missing() {
+        // RocksDB has no foreign keys, so an orphan letter is possible.
+        // Replay must fail without consuming the letter.
+        let dir = TempDir::new().expect("tempdir");
+        let store = RocksDbStore::open(dir.path().to_string_lossy().to_string()).expect("store");
+
+        store
+            .save_dead_letter(&DeadLetter {
+                id: "DL-ORPHAN".to_string(),
+                tx_id: "TX-MISSING".to_string(),
+                reason: "orphan".to_string(),
+                failed_at: SystemTime::now(),
+                raw_message: "<Document/>".to_string(),
+            })
+            .await
+            .expect("save dead letter");
+
+        let result = store.replay_dead_letter("DL-ORPHAN").await;
+        assert!(result.is_err(), "missing transaction row must fail replay");
+
+        let letters = store
+            .list_dead_letters(DeadLetterQuery {
+                pipeline: None,
+                limit: None,
+            })
+            .await
+            .expect("list");
+        assert_eq!(
+            letters.len(),
+            1,
+            "failed replay must not consume the letter"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_one_caller_succeeds_when_replays_race() {
+        let dir = TempDir::new().unwrap();
+        let store = RocksDbStore::open(dir.path().to_string_lossy()).unwrap();
+        store
+            .begin_transaction(&sample_record("race", "RECEIVED", "demo"))
+            .await
+            .unwrap();
+        store
+            .poison_transaction("race", "test failure")
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(
+            store.replay_dead_letter("DL-race"),
+            store.replay_dead_letter("DL-race"),
+        );
+        assert_ne!(first.is_ok(), second.is_ok(), "{first:?} {second:?}");
+        assert_eq!(
+            store.find_by_id("race").await.unwrap().unwrap().state,
+            "RECEIVED"
+        );
+        assert_eq!(store.count_dead_letters(None).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn replay_preserves_letter_when_payment_already_committed() {
+        let dir = TempDir::new().unwrap();
+        let store = RocksDbStore::open(dir.path().to_string_lossy()).unwrap();
+        let mut record = sample_record("race", "RECEIVED", "demo");
+        record.state = "COMMITTED".to_owned();
+        store.begin_transaction(&record).await.unwrap();
+        store
+            .save_dead_letter(&DeadLetter {
+                id: "DL-race".to_owned(),
+                tx_id: record.tx_id,
+                reason: "stale".to_owned(),
+                failed_at: SystemTime::now(),
+                raw_message: record.raw_message,
+            })
+            .await
+            .unwrap();
+        let error = store.replay_dead_letter("DL-race").await.unwrap_err();
+        assert!(error.to_string().contains("POISON"));
+        assert_eq!(
+            store.find_by_id("race").await.unwrap().unwrap().state,
+            "COMMITTED"
+        );
+        assert_eq!(store.count_dead_letters(None).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn poisoning_preserves_an_existing_letter_when_its_id_conflicts() {
+        let dir = TempDir::new().unwrap();
+        let store = RocksDbStore::open(dir.path().to_string_lossy()).unwrap();
+        store
+            .begin_transaction(&sample_record("conflict", "RECEIVED", "p1"))
+            .await
+            .unwrap();
+        store
+            .save_dead_letter(&DeadLetter {
+                id: "DL-conflict".into(),
+                tx_id: "another".into(),
+                reason: "existing".into(),
+                failed_at: SystemTime::now(),
+                raw_message: "<Document/>".into(),
+            })
+            .await
+            .unwrap();
+        let error = store
+            .poison_transaction("conflict", "failure")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("already exists"));
+        let row = store.find_by_id("conflict").await.unwrap().unwrap();
+        assert_eq!(row.state, "RECEIVED");
+        assert!(row.completed_at.is_none());
+        let letters = store
+            .list_dead_letters(DeadLetterQuery {
+                pipeline: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(letters.len(), 1);
+        assert_eq!(letters[0].tx_id, "another");
     }
 }

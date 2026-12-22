@@ -58,13 +58,30 @@ Avoid bypassing abstractions (for example, channel-specific logic leaking into r
 
 ## 4. Quality Gates (Local)
 
-Minimum before pushing:
+Run the fast gate during development and full verification before pushing.
+Both commands are registered in `verify.json`.
 
 ```bash
-cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+./scripts/verify gate
+./scripts/verify
 ```
+
+The fast gate checks formatting and Clippy under default and all features.
+Full verification also builds documentation, checks dependencies, runs both test suites and requires 60% line coverage.
+
+Install `cargo-deny`, `cargo-llvm-cov` and the pinned compiler’s coverage tools.
+
+```bash
+cargo install cargo-deny --version 0.19.0 --locked
+cargo install cargo-llvm-cov --version 0.6.16 --locked
+rustup component add llvm-tools-preview
+```
+
+Full verification starts a temporary PostgreSQL server on a private local socket.
+Install PostgreSQL 16 and set `PG_BIN` if its server tools are outside your search path.
+Alternatively, set `DATABASE_URL` to a disposable PostgreSQL database with permission to create schemas.
+Each test uses an isolated schema. Connection or setup failures fail verification.
+Standalone Cargo runs without `DATABASE_URL` omit the PostgreSQL checks.
 
 For perf-sensitive changes:
 
@@ -87,7 +104,7 @@ When changing behavior, add tests near the change.
 - Adapter/channel tests: cover inbound and outbound paths where feasible
 - Store changes: validate all supported backends affected by the change
 
-If a test cannot run in CI (external dependency), provide a deterministic fallback unit test and note manual verification steps in the PR.
+For tests requiring external services, include deterministic local coverage and record live results in the pull request.
 
 ## 6. Config and API Changes
 

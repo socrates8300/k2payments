@@ -6,9 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - Master keys stay raw UTF-8 unless prefixed with `hex:` or `base64:`. Silent decode of hex-looking or base64-valid strings is gone so existing encrypted blobs keep decrypting.
+- Master keys must now carry at least 32 bytes of key material; shorter keys are rejected at `CryptoService` construction.
+- `GET /metrics` now requires the same auth/RBAC as `/status` (operational data is not public). Prometheus scrapes must send a bearer token when admin auth is enabled; see `docs/OPERATIONS.md`.
 - `tls_enabled=true` without both `tls_cert` and `tls_key` is now a config error. TCP security is derived from the cert/key pair, not the flag alone.
+- TCP client (outbound) channels are never counted as secure: they have no TLS implementation, and `tls_*` keys on them are rejected until outbound TLS exists.
 - Admin `jwt_hs256` rejects empty role lists. Unknown `admin_auth.mode` strings fail closed instead of becoming `disabled`.
-- Coverage floor stays at 60 until a fresh llvm-cov measurement.
+- The local verification gate enforces a 60% line coverage floor.
 
 ### Added
 - New root documentation set:
@@ -44,11 +47,25 @@ All notable changes to this project will be documented in this file.
 - Runtime execution now emits participant and state-transition metrics (`mx_participant_duration_seconds`, `mx_participant_errors_total`, `mx_transaction_state_transitions_total`).
 - Runtime startup now performs configurable recovery replay of in-progress transactions from the store.
 - SQLite/PostgreSQL `Store::query()` now pushes filters/limits down to SQL instead of scanning and filtering in process memory.
-- `replay_dead_letter` now performs real replay-consumption semantics by deleting replayed dead-letter records (SQLite/PostgreSQL/RocksDB).
+- `replay_dead_letter` now replays for real: in one atomic step it resets the transaction row to `RECEIVED` and deletes the dead letter, so startup recovery picks the message up again (SQLite/PostgreSQL/RocksDB). Delete-only behavior that lost the raw message is gone.
 - Added `mxctl deadletter list|show|replay` commands for dead-letter operations via configured store backend.
 - Added `mxctl tx context` command backed by a new store API for persisted context mutation history.
 - Runtime now supports participant-config-only reload with strict topology-change rejection (pipeline/participant structure changes require restart).
 - gRPC/admin protobuf build scripts now use vendored `protoc` binaries for CI portability.
+
+### Fixed
+- Poisoning and dead-letter creation now commit together. Replay rejects stale letters and concurrent duplicate claims.
+- Recovery preserves receipt times, identifiers and audit entries. Poisoned retries count as failed and dead-lettered.
+- In-memory SQLite keeps one connection open so concurrent reads cannot reject payment writes.
+- Outbound errors omit sensitive endpoint details. Secure server validation requires a certificate and key.
+- Shutdown interrupts idle listeners and incomplete handshakes. Decoded TCP frames drain within a deadline.
+- RabbitMQ consumers preserve existing queue settings and create durable queues when missing.
+- Local verification runs PostgreSQL tests in isolated schemas and enforces the existing coverage floor.
+- The engine finishes or cancels message tasks before closing outbound channels and flushing storage.
+- The runtime reaps completed tasks continuously. A drain timeout now returns an error.
+- TCP ingress accepts a positive `idle_timeout_ms` for later frame reads. The default is 60 seconds.
+- Dependency advisories cleared via `cargo update` (rustls, rustls-webpki, h2, serde_json, url, webpki-roots, libz-sys, zstd-sys, hyper) and sqlx 0.9 (libsqlite3-sys >= 0.39). curve25519-dalek remains upstream-blocked via async-nats; its AVX-512-only advisory is unreachable on the pinned stable toolchain (documented in `deny.toml`).
+- Toolchain pinned to 1.98.0 so clippy/rustc drift cannot break the gate; `result_large_err` allowed on generated tonic modules and the gRPC authorize helper, and `tonic::Status` boxed in `mxctl` errors.
 
 ### Tested
 - `cargo fmt --all`
